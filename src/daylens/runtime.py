@@ -51,7 +51,7 @@ def load_config(config_path: str) -> dict:
 
     user_config = load_user_config()
     if isinstance(user_config, dict):
-        for key in ("obsidian_output_path", "theme", "db_path"):
+        for key in ("obsidian_output_path", "theme", "db_path", "secondary_backup_dir"):
             if key in user_config and user_config[key]:
                 config[key] = user_config[key]
 

@@ -67,6 +67,9 @@ class TrayManager:
 
     def set_main_window(self, window) -> None:
         self.main_window = window
+        health = getattr(window, "_recording_health", None)
+        if health is not None:
+            self.recording_health_changed(health.status)
 
     def _show_tray_popup(self) -> None:
         popup = QWidget()
@@ -110,7 +113,8 @@ class TrayManager:
         btn_open.clicked.connect(lambda: (popup.close(), self._open_window()))
         layout.addWidget(btn_open)
 
-        btn_pause = QPushButton("暂停记录")
+        paused = self.main_window and self.main_window.worker.is_paused()
+        btn_pause = QPushButton("继续记录" if paused else "暂停记录")
         btn_pause.setCursor(Qt.PointingHandCursor)
         btn_pause.clicked.connect(lambda: (popup.close(), self._toggle_pause()))
         layout.addWidget(btn_pause)
@@ -159,13 +163,8 @@ class TrayManager:
             self.main_window.activateWindow()
 
     def _toggle_pause(self) -> None:
-        if not self.main_window or not hasattr(self.main_window, "worker"):
-            return
-        worker = self.main_window.worker
-        if worker.is_paused():
-            worker.resume()
-        else:
-            worker.pause()
+        if self.main_window is not None:
+            self.main_window._toggle_pause()
 
     def _auto_generate_report(self) -> None:
         """兼容旧调用入口；仅在显式调用时生成，不再由定时器触发。"""
@@ -237,7 +236,20 @@ class TrayManager:
                     and hasattr(self.main_window, "worker")
                     and self.main_window.worker.is_paused()
                 ),
+                recording_status=getattr(getattr(self.main_window, "_recording_health", None), "status", ""),
             )
             self.tray.setToolTip(tooltip)
         except Exception as exc:
             print(f"[TrayManager] _update_tooltip error: {exc}", file=sys.stderr)
+
+    def recording_health_changed(self, status: str, error: str = "") -> None:
+        if self.tray is None:
+            return
+        from ..services.shell_service import RECORDING_STATUS_LABELS
+
+        label = RECORDING_STATUS_LABELS.get(status, status)
+        lines = self.tray.toolTip().splitlines()
+        existing = [line for line in lines if not line.startswith("状态: ")]
+        self.tray.setToolTip("\n".join([*(existing or ["DayLens"]), f"状态: {label}"]))
+        if status in {"fatal", "sample_delayed"}:
+            self.tray.showMessage("DayLens", label + (f" · {error}" if error else ""), QSystemTrayIcon.Warning)

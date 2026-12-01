@@ -13,6 +13,7 @@ SETTING_KEYS = [
     "obsidian_output_path",
     "theme",
     "startup_enabled",
+    "watchdog_enabled",
     "wizard_completed",
     "weekday_entertainment_limit_minutes",
     "weekend_entertainment_limit_minutes",
@@ -92,7 +93,7 @@ def merge_db_settings(config: dict, db_path: str) -> None:
             config[key] = parsed
             if key in _TRACKER_INTEGER_KEYS:
                 config.setdefault("tracker", {})[key] = parsed
-        elif key == "startup_enabled":
+        elif key in {"startup_enabled", "watchdog_enabled"}:
             normalized = value.lower()
             if normalized not in {"true", "1", "yes", "false", "0", "no"}:
                 continue
@@ -380,10 +381,25 @@ def apply_custom_rules(config: dict, custom_rules: dict[str, dict]) -> None:
     config["categories"] = result
 
 
-def delete_activity_logs_before(db_path: str, cutoff_date: str) -> None:
+def delete_activity_logs_before(db_path: str, cutoff_date: str, *, preview: bool = False) -> tuple[int, int]:
+    from .stats_repository import _filter_uncovered_legacy_rows
+
     conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
     try:
-        conn.execute("DELETE FROM activity_logs WHERE date < ?", (cutoff_date,))
+        if not preview:
+            conn.execute("BEGIN IMMEDIATE")
+        legacy = [dict(row) for row in conn.execute(
+            "SELECT id, timestamp, date FROM activity_logs WHERE date < ?", (cutoff_date,)
+        )]
+        sessions = [dict(row) for row in conn.execute(
+            "SELECT date, start_time, end_time FROM activity_sessions WHERE date < ?", (cutoff_date,)
+        )]
+        uncovered = {row["id"] for row in _filter_uncovered_legacy_rows(sessions, legacy)}
+        covered = [(row["id"],) for row in legacy if row["id"] not in uncovered]
+        if not preview:
+            conn.executemany("DELETE FROM activity_logs WHERE id = ?", covered)
         conn.commit()
+        return len(covered), len(uncovered)
     finally:
         conn.close()

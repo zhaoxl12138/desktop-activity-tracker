@@ -48,6 +48,9 @@ def load_settings(directory):
         value = data.get('monthly_budget_micros')
         if type(value) is int and 0 <= value <= 5_000_000:
             result['monthly_budget_micros'] = value
+        exclusions = normalize_excluded_apps(data.get('cloud_excluded_apps'))
+        if exclusions:
+            result['cloud_excluded_apps'] = exclusions
         return result
     except (OSError, ValueError, TypeError, AttributeError):
         # A bad config never enables transmission.
@@ -61,12 +64,24 @@ def save_settings(directory, settings):
         raise ValueError('AI开关格式无效')
     if type(clean['monthly_budget_micros']) is not int or not 0 <= clean['monthly_budget_micros'] <= 5_000_000:
         raise ValueError('月预算应在0至5元之间')
+    exclusions = normalize_excluded_apps(settings.get('cloud_excluded_apps'))
+    if exclusions:
+        clean['cloud_excluded_apps'] = exclusions
     atomic_json(Path(directory) / 'settings.json', clean)
+
+
+def normalize_excluded_apps(values):
+    if not isinstance(values, list):
+        return []
+    return sorted({value.strip().casefold() for value in values
+                   if isinstance(value, str) and value.strip()})
 
 
 def title_context(process, title, settings, rule_version):
     process, title = str(process or '').strip().casefold(), str(title or '').strip()
     if not process or not title:
+        return None
+    if rule_version in {'outbound', 'privacy'} and process in settings.get('cloud_excluded_apps', ()):
         return None
     identity_title = re.sub(r'\s+', ' ', title).strip()
     identity_title = re.sub(r'\s*[-—|]\s*(?:Google Chrome|Microsoft Edge|Mozilla Firefox)$', '', identity_title, flags=re.I)
@@ -74,7 +89,7 @@ def title_context(process, title, settings, rule_version):
     title = re.sub(r'https?://\S+|www\.\S+', '[网址]', title, flags=re.I)
     title = re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[邮箱]', title)
     title = re.sub(r'(?<!\d)\d{7,}(?!\d)', '[号码]', title)
-    title = re.sub(r'[A-Za-z]:[\\/][^\s]+', '[路径]', title)
+    title = re.sub(r'(?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*', '[路径]', title)
     title = re.sub(r'(?i)\b(?:sk-|Bearer\s+)[A-Za-z0-9_-]+', '[密钥]', title)
     title = re.sub(r'\s+', ' ', title).strip()
     title = re.sub(r'\s*[-—|]\s*(?:Google Chrome|Microsoft Edge|Mozilla Firefox)$', '', title, flags=re.I)

@@ -54,6 +54,12 @@ def _run_qt_smoke() -> bool:
 
 
 def main():
+    from daylens.services.watchdog_service import WATCHDOG_ARGUMENT, run_watchdog
+
+    if len(sys.argv) == 4 and sys.argv[1] == WATCHDOG_ARGUMENT:
+        run_watchdog(int(sys.argv[2]), int(sys.argv[3]))
+        return
+
     parser = build_parser()
     args = parser.parse_args()
 
@@ -61,14 +67,15 @@ def main():
         launch_gui()
         return
 
-    if args.command == 'maintenance-exit':
-        from daylens import get_data_dir
-        from daylens.services.maintenance_control import request_exit_and_wait
-        request_exit_and_wait(get_data_dir())
-        return
-
     config_path = resolve_config_path()
     config = load_config(config_path)
+    from daylens.app_paths import AppPaths
+    paths = AppPaths.from_database(database.get_db_path(config))
+
+    if args.command == 'maintenance-exit':
+        from daylens.services.maintenance_control import request_exit_and_wait
+        request_exit_and_wait(paths.database.parent)
+        return
 
     if args.command == "start":
         handle_start(config, config_path)
@@ -77,11 +84,11 @@ def main():
     elif args.command == "report":
         handle_report(config, args)
     elif args.command == "export":
-        handle_export(config, args, resolve_reports_dir())
+        handle_export(config, args, str(paths.reports_dir))
     elif args.command == "weekly":
-        handle_weekly(config, args, resolve_reports_dir())
+        handle_weekly(config, args, str(paths.reports_dir))
     elif args.command == "monthly":
-        handle_monthly(config, args, resolve_reports_dir())
+        handle_monthly(config, args, str(paths.reports_dir))
 
 
 if __name__ == "__main__":

@@ -324,6 +324,7 @@ def generate_default_config(path):
 
 USER_CONFIG_VERSION = 1
 _USER_CONFIG_KEYS = {
+    "secondary_backup_dir": str,
     "theme": str,
     "db_path": str,
     "obsidian_output_path": str,

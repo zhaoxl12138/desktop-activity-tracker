@@ -21,6 +21,8 @@ from .gui_shutdown_service import (
     stop_recording_worker_safely,
 )
 from .instance_lock import acquire_recording_lock
+from .recording_preference import RecordingPreference
+from .settings_service import finish_database_switch
 from .logging_service import (
     configure_app_logging,
     install_native_fault_handler,
@@ -28,6 +30,7 @@ from .logging_service import (
     install_thread_exception_handler,
     start_runtime_diagnostics,
 )
+from .watchdog_service import RECOVERY_ATTEMPTS_ENV, Watchdog
 
 
 DUPLICATE_INSTANCE_MESSAGE = "程序已在运行中，请查看系统托盘图标。"
@@ -68,10 +71,11 @@ def _activate_existing_window() -> None:
         user32.MessageBoxW(0, DUPLICATE_INSTANCE_MESSAGE, "DayLens", 0x40)
 
 
-def ensure_single_instance() -> tuple[bool, object | None]:
+def ensure_single_instance(*, quiet: bool = False) -> tuple[bool, object | None]:
     acquired, lock = acquire_recording_lock()
     if not acquired:
-        _activate_existing_window()
+        if not quiet:
+            _activate_existing_window()
         return False, None
     return True, lock
 
@@ -86,19 +90,33 @@ def shutdown_gui_runtime(worker: object | None) -> WorkerShutdownResult:
 
 
 def launch_gui() -> None:
-    is_first, _mutex = ensure_single_instance()
+    recovery_attempts = os.environ.pop(RECOVERY_ATTEMPTS_ENV, "")
+    is_first, _mutex = ensure_single_instance(quiet=bool(recovery_attempts))
     if not is_first:
         sys.exit(0)
 
     config_path = resolve_config_path()
     config = load_config(config_path)
-    paths = resolve_runtime_paths(config)
-    config, db_path = prepare_runtime_config(config)
+    from ..database import get_db_path
+
+    try:
+        paths = resolve_runtime_paths(config)
+        config, db_path = prepare_runtime_config(config)
+    except Exception:
+        if not finish_database_switch(get_db_path(config), rollback=True):
+            raise
+        config = load_config(config_path)
+        paths = resolve_runtime_paths(config)
+        config, db_path = prepare_runtime_config(config)
     log_path = configure_app_logging(db_path)
     diagnostics = start_runtime_diagnostics(db_path)
     install_thread_exception_handler()
     install_native_fault_handler(db_path)
     LOGGER.info("DayLens GUI starting; database=%s log=%s", db_path, log_path)
+    if recovery_attempts:
+        LOGGER.warning("DayLens was restarted by the watchdog after an unexpected exit")
+    watchdog = Watchdog(recovery_attempts)
+    watchdog.configure(config.get("watchdog_enabled") is True)
 
     from PySide6.QtGui import QFont
     from PySide6.QtCore import QTimer
@@ -134,14 +152,52 @@ def launch_gui() -> None:
         wizard.exec()
         refresh_custom_rules(config, db_path)
 
-    worker = RecordingWorker(config_path, db_path, config, paths=paths)
+    worker = RecordingWorker(config_path, db_path, config, paths=paths,
+                             recording_preference=RecordingPreference())
     worker.start()
 
     tray = TrayManager(app, db_path, config, reports_dir)
     window = MainWindow(get_app_root(), config, db_path, config_path, reports_dir, worker)
     window.tray = tray
     tray.set_main_window(window)
-    window.show()
+    recording_ready = False
+
+    def mark_recording_ready() -> None:
+        nonlocal recording_ready
+        health = window.worker.health
+        paused_ready = health.ready and health.status == "paused"
+        sampled = health.last_sample_at is not None and health.status == "running"
+        if not recording_ready and (paused_ready or sampled):
+            recording_ready = True
+            diagnostics.heartbeat("recording_paused" if paused_ready else "recording_ready")
+            try:
+                finish_database_switch(db_path)
+            except OSError:
+                LOGGER.exception("Unable to clear the database switch marker")
+            ready_timer.stop()
+        elif health.status == "fatal" and not window.worker.isRunning():
+            try:
+                if finish_database_switch(db_path, rollback=True):
+                    window._restart_app()
+            except OSError:
+                LOGGER.exception("Unable to restore the previous database setting")
+            ready_timer.stop()
+
+    ready_timer = QTimer(app)
+    ready_timer.timeout.connect(mark_recording_ready)
+    ready_timer.start(500)
+
+    def refresh_watchdog() -> None:
+        watchdog.configure(window.config.get("watchdog_enabled") is True)
+
+    window.pages["settings"].config_saved.connect(
+        lambda saved: watchdog.configure(saved.get("watchdog_enabled") is True)
+    )
+    heartbeat_timer.timeout.connect(refresh_watchdog)
+    if recovery_attempts and tray.tray is not None:
+        tray.tray.showMessage("DayLens", "DayLens 已在异常退出后自动重启。")
+    else:
+        window.show()
 
     while True:
         exit_code = app.exec()
@@ -150,6 +206,7 @@ def launch_gui() -> None:
         if shutdown_result.completed:
             LOGGER.info("DayLens GUI stopped cleanly; exit_code=%s", exit_code)
             diagnostics.mark_clean_shutdown(exit_code=exit_code)
+            watchdog.stop()
             break
         LOGGER.error("GUI shutdown incomplete: %s", shutdown_result.message)
         diagnostics.heartbeat("shutdown_incomplete")

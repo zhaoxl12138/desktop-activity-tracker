@@ -53,6 +53,7 @@ class RecordingHealth:
     recovery_path: str = ""
     recovery_status: str = "none"
     shutdown_safe: bool = False
+    ready: bool = False
 
 
 @dataclass
@@ -107,6 +108,7 @@ class RecordingWorker(QThread):
         recovery_path=None,
         monotonic_clock=None,
         paths=None,
+        recording_preference=None,
     ):
         super().__init__()
         self.config_path = config_path
@@ -118,6 +120,9 @@ class RecordingWorker(QThread):
         self._running = threading.Event()
         self._running.set()
         self._paused = threading.Event()
+        self.recording_preference = recording_preference
+        if recording_preference is not None and recording_preference.is_paused():
+            self._paused.set()
         self._pause_requested = threading.Event()
         self._keyboard_activity = threading.Event()
         self._commands: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -135,9 +140,10 @@ class RecordingWorker(QThread):
         self._sampling_cadence = _FixedSamplingCadence(self._monotonic_clock)
         self._sample_health_started_at = self._monotonic_clock()
         self._last_sample_monotonic = None
+        self._last_successful_sample_monotonic = None
         self._last_sample_wall = None
         self._measurement_shadow = MeasurementShadowRecorder(
-            self.paths.logs_dir / "measurement-shadow.json"
+            self.paths.logs_dir / "measurement-shadow.json", deferred=True
         )
         self._shutdown_deadline = None
         self._recovery_spool = SessionRecoverySpool(
@@ -146,7 +152,7 @@ class RecordingWorker(QThread):
         )
         recovery_exists = self._recovery_spool.path.exists()
         self._health = RecordingHealth(
-            status="starting",
+            status="paused" if self.is_paused() else "starting",
             recovery_pending=1 if recovery_exists else 0,
             recovery_path=str(self._recovery_spool.path),
             recovery_status="pending" if recovery_exists else "none",
@@ -235,10 +241,13 @@ class RecordingWorker(QThread):
         recovery_pending: int | None = None,
         recovery_status: str | None = None,
         shutdown_safe: bool | None = None,
+        ready: bool | None = None,
     ) -> None:
         with self._health_lock:
             updates = {"pending_persists": self._pending_persist_count()}
             if status is not None:
+                if self.is_paused() and status not in {"fatal", "stopped"}:
+                    status = "paused"
                 updates["status"] = status
             if last_sample_at is not None:
                 updates["last_sample_at"] = last_sample_at
@@ -252,6 +261,8 @@ class RecordingWorker(QThread):
                 updates["recovery_status"] = recovery_status
             if shutdown_safe is not None:
                 updates["shutdown_safe"] = bool(shutdown_safe)
+            if ready is not None:
+                updates["ready"] = ready
             self._health = replace(self._health, **updates)
             snapshot = self._health
         self.health_updated.emit(snapshot)
@@ -362,7 +373,7 @@ class RecordingWorker(QThread):
             self._listener = keyboard.Listener(on_press=self._on_key_press)
             self._listener.daemon = True
             self._listener.start()
-            self._set_health("running")
+            self._set_health("running", ready=True)
             self._sampling_cadence.reset()
 
             while self._running.is_set():
@@ -379,35 +390,34 @@ class RecordingWorker(QThread):
                     self._sampling_cadence.reset()
                     self._last_sample_monotonic = None
                     self._last_sample_wall = None
+                    self._last_successful_sample_monotonic = None
+                    self._sample_health_started_at = self._monotonic_clock()
                     continue
 
                 try:
                     sample_monotonic = self._monotonic_clock()
                     sample_wall = datetime.now()
-                    self._measurement_shadow.record_sample(observe_sample_interval(
+                    observation = observe_sample_interval(
                         previous_monotonic=self._last_sample_monotonic,
                         current_monotonic=sample_monotonic,
                         previous_wall=self._last_sample_wall,
                         current_wall=sample_wall,
                         expected_seconds=self.sample_interval,
-                    ))
+                    )
                     self._last_sample_monotonic = sample_monotonic
                     self._last_sample_wall = sample_wall
                     idle_sec = activity_detector.get_idle_seconds()
                     win_info = window_detector.get_foreground_window_info()
                     snapshot = self._tracker.tick(idle_sec, win_info)
-                    if audio_detector is not None:
-                        consume = getattr(audio_detector, "consume_last_evidence", None)
-                        if callable(consume):
-                            self._measurement_shadow.record_playback(consume())
+                    self._record_sample_success(sample_wall)
                     if snapshot is not None:
-                        sampled_at = datetime.now()
                         self.sample_updated.emit(snapshot)
-                        self._record_sample_success(sampled_at)
                 except _PersistenceQueueFull:
                     raise
                 except Exception as error:
                     self._record_sample_failure(error)
+                else:
+                    self._record_diagnostics(observation, audio_detector)
 
                 self._sleep_check(
                     self._sampling_cadence.next_sleep_ms(self.sample_interval)
@@ -417,11 +427,14 @@ class RecordingWorker(QThread):
             # transferred every unresolved session to the recovery spool.
             self._mark_fatal(error, recoverable=self._recoverable_fatal)
         finally:
-            if intelligence is not None:
-                intelligence.close()
             try:
                 self._cleanup()
             finally:
+                if intelligence is not None:
+                    try:
+                        intelligence.close()
+                    except Exception:
+                        LOGGER.exception("Unable to save optional intelligence state")
                 if audio_detector is not None:
                     try:
                         audio_detector.close()
@@ -432,7 +445,23 @@ class RecordingWorker(QThread):
                         uninitialize_audio_com()
                     except Exception:
                         pass
-                self._measurement_shadow.close()
+                if self._measurement_shadow is not None:
+                    try:
+                        self._measurement_shadow.close()
+                    except Exception:
+                        LOGGER.exception("Unable to close measurement diagnostics")
+
+    def _record_diagnostics(self, observation, audio_detector) -> None:
+        if self._measurement_shadow is None:
+            return
+        try:
+            self._measurement_shadow.record_sample(observation)
+            consume = getattr(audio_detector, "consume_last_evidence", None)
+            if callable(consume):
+                self._measurement_shadow.record_playback(consume())
+        except Exception:
+            LOGGER.exception("Disabling measurement diagnostics for this recording worker")
+            self._measurement_shadow = None
 
     def _cleanup(self) -> None:
         self._shutdown_deadline = (
@@ -513,7 +542,7 @@ class RecordingWorker(QThread):
         self._shutdown_deadline = None
 
     def _record_sample_success(self, sampled_at: datetime) -> None:
-        self._last_sample_monotonic = self._monotonic_clock()
+        self._last_successful_sample_monotonic = self._monotonic_clock()
         if self._pending_persists:
             status = (
                 "degraded"
@@ -528,16 +557,19 @@ class RecordingWorker(QThread):
             status = "running"
             error = ""
             self._last_error = ""
-        self._set_health(
-            status,
-            last_sample_at=sampled_at,
-            error=error,
-        )
+        self._set_health(status, last_sample_at=sampled_at, error=error)
+
+    def sampling_is_stale(self) -> bool:
+        if self.is_paused():
+            return False
+        last_success = self._last_successful_sample_monotonic
+        reference = self._sample_health_started_at if last_success is None else last_success
+        return self._monotonic_clock() - reference >= max(5.0, self.sample_interval * 3.0)
 
     def _record_sample_failure(self, error) -> None:
         last_success = (
-            self._last_sample_monotonic
-            if self._last_sample_monotonic is not None
+            self._last_successful_sample_monotonic
+            if self._last_successful_sample_monotonic is not None
             else self._sample_health_started_at
         )
         elapsed = max(0.0, self._monotonic_clock() - last_success)
@@ -785,7 +817,8 @@ class RecordingWorker(QThread):
                 keys.append(key)
 
     def _on_key_press(self, _key) -> None:
-        self._keyboard_activity.set()
+        if not self.is_paused():
+            self._keyboard_activity.set()
 
     def _consume_keyboard_activity(self) -> None:
         if not self._keyboard_activity.is_set():
@@ -895,14 +928,24 @@ class RecordingWorker(QThread):
         self._commands.put(("reload_classifier", None))
 
     def pause(self):
-        self._pause_requested.set()
         self._paused.set()
+        self._pause_requested.set()
+        self._keyboard_activity.clear()
+        self._set_health("paused" if self.health.status != "fatal" else "fatal")
+        if self.recording_preference is not None:
+            self.recording_preference.save(True)
 
     def reload_intelligence(self):
         self._commands.put(('reload_intelligence', None))
 
     def resume(self):
+        if self.recording_preference is not None:
+            self.recording_preference.save(False)
+        self._sample_health_started_at = self._monotonic_clock()
+        self._last_successful_sample_monotonic = None
         self._paused.clear()
+        if self.health.status == "paused":
+            self._set_health("starting", error="")
 
     def stop(self):
         self._running.clear()

@@ -18,10 +18,14 @@ class PhoneUsagePage(QWidget):
     refresh_requested = Signal()
     receiver_settings_requested = Signal()
 
-    def __init__(self, archive: Path):
+    _index_job = "phone:date-index"
+
+    def __init__(self, archive: Path, tasks=None):
         super().__init__()
         self._archive = archive
         self._active = False
+        self._tasks = tasks
+        self._date_index = phone_usage.PhoneDateIndex()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(14)
@@ -58,6 +62,11 @@ class PhoneUsagePage(QWidget):
         self.status.setWordWrap(True)
         self.status.setStyleSheet(f"color: {ui_style.COLORS['text_secondary']};")
         layout.addWidget(self.status)
+        self.sync_status = QLabel()
+        self.sync_status.setWordWrap(True)
+        self.sync_status.setStyleSheet(f"color: {ui_style.COLORS['text_secondary']};")
+        self.sync_status.hide()
+        layout.addWidget(self.sync_status)
 
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["排名", "App", "累计时长"])
@@ -75,6 +84,18 @@ class PhoneUsagePage(QWidget):
         self.day.currentIndexChanged.connect(lambda: self._show_usage(update_dates=False))
         refresh.clicked.connect(self.refresh)
         refresh.clicked.connect(self.refresh_requested)
+        if tasks is not None:
+            tasks.task_completed.connect(self._receive_dates)
+            tasks.task_failed.connect(self._date_index_failed)
+
+    def set_sync_status(self, result) -> None:
+        parts = [result.detail]
+        if result.received_at:
+            parts.append(f"昨天数据的接收时间 {result.received_at:%m-%d %H:%M}")
+        if result.copied_at:
+            parts.append(f"本地复制时间 {result.copied_at:%m-%d %H:%M}")
+        self.sync_status.setText("  ·  ".join(parts))
+        self.sync_status.show()
 
     def activate(self, force: bool = False) -> None:
         self._active = True
@@ -89,6 +110,16 @@ class PhoneUsagePage(QWidget):
 
     def refresh(self) -> None:
         self._show_usage(update_dates=True)
+
+    def _receive_dates(self, key, dates) -> None:
+        if key == self._index_job:
+            self._set_available_dates(dates)
+            if self._active and self.period.currentData() == 1:
+                self._show_usage(update_dates=False)
+
+    def _date_index_failed(self, key, _error) -> None:
+        if key == self._index_job and self.period.currentData() == 1:
+            self.status.setText("无法读取本地手机记录的日期列表。")
 
     def _set_available_dates(self, dates: list[date]) -> None:
         selected = self.day.currentText()
@@ -110,27 +141,27 @@ class PhoneUsagePage(QWidget):
             today = date.today()
             if days == 1:
                 if update_dates:
-                    self._set_available_dates(phone_usage.available_phone_days(self._archive, today))
+                    if self._tasks is not None:
+                        self._tasks.submit(self._index_job, lambda: self._date_index.refresh(self._archive, today))
+                        if self.day.currentIndex() < 0:
+                            self.status.setText("正在读取日期…")
+                            return
+                    else:
+                        self._set_available_dates(self._date_index.refresh(self._archive, today))
                 if self.day.currentIndex() < 0:
                     self.status.setText("暂无可查看的手机使用记录。")
                     return
                 end = date.fromisoformat(self.day.currentText())
             else:
-                end = today - timedelta(days=1)
+                end = today
             start = end - timedelta(days=days - 1)
             usage = phone_usage.load_phone_usage(self._archive, start, end)
         except (OSError, RuntimeError):
             self._set_available_dates([])
             self.status.setText("无法读取本地手机使用记录。")
             return
-        if days == 1 and not usage.received_days and not update_dates:
-            self.refresh()
-            return
-
         period_text = end.isoformat() if days == 1 else f"{start.isoformat()} 至 {end.isoformat()}"
-        details = [period_text, f"已收到 {usage.received_days}/{days} 天"]
-        if usage.snapshot_days:
-            details.append(f"其中 {usage.snapshot_days} 天为当日快照")
+        details = [period_text, f"已统计 {usage.received_days}/{days} 天"]
         if usage.unreadable_days:
             details.append(f"{usage.unreadable_days} 天无法读取")
         self.status.setText("  ·  ".join(details))

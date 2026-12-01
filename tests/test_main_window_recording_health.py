@@ -33,10 +33,10 @@ def test_recording_health_ui_uses_real_sample_time_and_does_not_invent_one():
         recovery_status="none",
     )
 
-    MainWindow._on_recording_health(window, stopped)
+    MainWindow._show_recording_health(window, stopped)
 
     assert window.sidebar_sample_time.text.endswith("09:15:30")
-    assert window.sidebar_record_status.text == "待恢复"
+    assert window.sidebar_record_status.text == "记录已停止"
 
     MainWindow._update_recording_health_ui(window)
     assert window.sidebar_sample_time.text.endswith("09:15:30")
@@ -59,8 +59,8 @@ def test_recording_health_ui_exposes_delay_and_error_without_sample_time():
         recovery_status="none",
     )
 
-    MainWindow._on_recording_health(window, delayed)
+    MainWindow._show_recording_health(window, delayed)
 
-    assert window.sidebar_record_status.text == "待恢复"
+    assert window.sidebar_record_status.text == "采样中断"
     assert window.sidebar_sample_time.text.endswith("--")
     assert "foreground unavailable" not in window.sidebar_record_status.text

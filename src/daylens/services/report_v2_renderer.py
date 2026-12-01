@@ -100,7 +100,18 @@ def render_report(model: dict) -> str:
         f"- 有记录日期：{len(totals['dates_with_data'])}/{len(model['observed_dates'])} 天（不代表全天覆盖）",
     ]
     apps = model["stats"]["by_app"]
-    lines.append("- 最长使用软件：" + text(apps[0]["process_name"] if apps else "-"))
+    app_totals = {}
+    app_names = {}
+    for app in apps:
+        name = app["process_name"].casefold()
+        if name:
+            app_totals[name] = app_totals.get(name, 0) + app["effective_seconds"]
+            app_names.setdefault(name, app["process_name"])
+    top_app = min(app_totals, key=lambda name: (-app_totals[name], name), default="-")
+    lines.append("- 最长使用软件：" + text(app_names.get(top_app, "-")))
+    if kind == "monthly" and model["observed_dates"]:
+        daily_average = round(totals["effective_seconds"] / len(model["observed_dates"]))
+        lines.append(f"- 日均有效活动（按已过去天数）：{fmt_seconds(daily_average)}")
     if (
         totals["legacy_session_count"]
         or totals["legacy_log_sample_count"]

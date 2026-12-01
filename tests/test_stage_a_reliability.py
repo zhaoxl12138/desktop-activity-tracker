@@ -128,18 +128,22 @@ def test_safe_release_never_forces_a_running_process(monkeypatch):
     import importlib.util
     from pathlib import Path
     import pytest
+    from types import SimpleNamespace
+    from daylens.services import maintenance_control
     spec = importlib.util.spec_from_file_location('release_a', Path(__file__).parents[1]/'tools/build_release.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, '_running_daylens_pids', lambda:[123])
+    monkeypatch.setattr(module, '_read_runtime_state', lambda _: {'pid': 123})
     calls = []
     def fail(*args, **kwargs):
         calls.append(args[0])
         raise RuntimeError('maintenance failed')
-    monkeypatch.setattr(module.subprocess, 'run', fail)
+    monkeypatch.setattr(maintenance_control, 'request_exit_and_wait', fail)
+    paths = SimpleNamespace(database=Path('custom/usage.db'))
     with pytest.raises(RuntimeError):
-        module._stop_running_gracefully()
-    assert calls and all('taskkill' not in str(call) for call in calls)
+        module._stop_running_gracefully(paths)
+    assert calls == [paths.database.parent]
 
 
 def test_state_transaction_recovers_interrupted_multifile_commit(tmp_path, monkeypatch):

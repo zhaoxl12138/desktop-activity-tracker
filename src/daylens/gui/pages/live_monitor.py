@@ -75,6 +75,11 @@ class LiveMonitorPage(QWidget):
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(14)
 
+        self.recording_status = QLabel()
+        self.recording_status.setTextFormat(Qt.PlainText)
+        self.recording_status.hide()
+        layout.addWidget(self.recording_status)
+
         layout.addWidget(self._build_current_session_card())
         # Keep the controls as hidden compatibility endpoints for the existing
         # correction workflow and main-window signal wiring.  The visible
@@ -97,6 +102,11 @@ class LiveMonitorPage(QWidget):
         self.table.itemSelectionChanged.connect(self._capture_selected_sample)
         self._review_mtime = None
         self.refresh_reviews(force=True)
+
+    def show_recording_status(self, message: str, error: str) -> None:
+        self.recording_status.setText(message)
+        self.recording_status.setToolTip(error)
+        self.recording_status.setVisible(bool(message))
 
     def _correct_current(self):
         if not self._samples:

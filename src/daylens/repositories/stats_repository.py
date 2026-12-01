@@ -220,9 +220,10 @@ def _summarize_session_rows(rows) -> tuple[dict, dict[str, dict]]:
         )
 
         for summary in (totals, daily):
-            summary["engaged_seconds"] += engaged
-            summary["passive_seconds"] += passive
-            summary["work_engaged_seconds"] += work_engaged
+            if not anomalous and metric_version != "legacy":
+                summary["engaged_seconds"] += engaged
+                summary["passive_seconds"] += passive
+                summary["work_engaged_seconds"] += work_engaged
             summary["session_count"] += 1
             summary["legacy_session_count"] += int(metric_version == "legacy")
             summary["session_anomaly_count"] += int(anomalous)

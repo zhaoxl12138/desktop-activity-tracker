@@ -16,6 +16,10 @@ class AppPaths:
     def phone_archive(self) -> Path:
         return self.database.parent / "iphone-screen-time"
 
+    @property
+    def backups_dir(self) -> Path:
+        return self.database.parent / "backups"
+
     @classmethod
     def from_database(cls, database, *, program_dir=None, reports_dir=None):
         from . import get_app_root

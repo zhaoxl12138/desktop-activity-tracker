@@ -29,6 +29,7 @@ def _build_page(tmp_path, monkeypatch, background_tasks=None):
         "tracker": {"sample_interval_seconds": 1, "idle_threshold_seconds": 60},
     }
     monkeypatch.setattr(settings_service, "load_page_config", lambda *_: dict(config))
+    monkeypatch.setattr(settings_service, "preflight_database_selection", lambda *_: None)
     monkeypatch.setattr(
         settings_service,
         "save_page_config",
@@ -111,6 +112,26 @@ def test_failed_startup_shortcut_is_saved_as_disabled(tmp_path, monkeypatch):
 
     assert captured["startup_enabled"] is False
     assert page.chk_startup.isChecked() is False
+    page.deleteLater()
+
+
+def test_watchdog_checkbox_defaults_off_and_persists_changes(tmp_path, monkeypatch):
+    _app, page, _worker, _old_db = _build_page(tmp_path, monkeypatch)
+    saved = []
+
+    def fake_save(**kwargs):
+        saved.append(kwargs["watchdog_enabled"])
+        return dict(page.config)
+
+    monkeypatch.setattr(settings_service, "save_page_config", fake_save)
+    assert not page.chk_watchdog.isChecked()
+
+    page.chk_watchdog.setChecked(True)
+    page._save_all()
+    page.chk_watchdog.setChecked(False)
+    page._save_all()
+
+    assert saved == [True, False]
     page.deleteLater()
 
 

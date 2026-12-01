@@ -1,6 +1,8 @@
 """Settings page - general configuration and data maintenance."""
 
 import os
+from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QSpinBox,
@@ -9,6 +11,10 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 
 from ...services import settings_service
+from ...services.backup_service import (
+    BackupResult, DAILY_BACKUP_JOB, MANUAL_BACKUP_JOB, RESTORE_BACKUP_JOB,
+    SECONDARY_BACKUP_FOLDER, create_backup_with_secondary, latest_backup, restore_backup_copy,
+)
 from ...services.data_quality_service import (
     inspect_data_quality,
     preview_repairable_sessions,
@@ -65,6 +71,7 @@ class SettingsPage(QWidget):
     def __init__(self, config_path, db_path, reports_dir, worker=None, background_tasks=None, *, paths=None):
         super().__init__()
         self.config_path = config_path
+        self.pending_database_path = None
         self.db_path = db_path
         self.reports_dir = reports_dir
         self.worker = worker
@@ -163,8 +170,8 @@ class SettingsPage(QWidget):
         goals_layout.addLayout(weekend_row)
         layout.addWidget(goals_group)
 
-        # ── Startup ──
-        g_startup = QGroupBox("开机自启")
+        # ── Startup and recovery ──
+        g_startup = QGroupBox("启动与恢复")
         g_startup.setStyleSheet(build_group_style())
         gsl = QVBoxLayout(g_startup)
         gsl.setContentsMargins(16, 20, 16, 16)
@@ -173,11 +180,21 @@ class SettingsPage(QWidget):
         self.chk_startup = QCheckBox("开机自启")
         self.chk_startup.setToolTip("随系统自动启动并最小化到托盘。")
         self.chk_startup.setChecked(self.config.get("startup_enabled", False))
-        self.chk_startup.setStyleSheet(
+        checkbox_style = (
             f"font-size: 14px; font-weight: 700; color: {ui_style.COLORS['text']};"
             f" QCheckBox::indicator {{ width: 18px; height: 18px; }}"
         )
+        self.chk_startup.setStyleSheet(checkbox_style)
         gsl.addWidget(self.chk_startup)
+
+        self.chk_watchdog = QCheckBox("异常退出后自动重启")
+        self.chk_watchdog.setChecked(self.config.get("watchdog_enabled", False))
+        self.chk_watchdog.setStyleSheet(checkbox_style)
+        gsl.addWidget(self.chk_watchdog)
+        recovery_help = QLabel("保存后，守护进程会在 DayLens 异常退出时重新启动它。通过托盘正常退出后，DayLens 会保持关闭。")
+        recovery_help.setWordWrap(True)
+        recovery_help.setStyleSheet(f"color: {ui_style.COLORS['text_secondary']};")
+        gsl.addWidget(recovery_help)
         layout.addWidget(g_startup)
 
         # ── Path settings ──
@@ -229,6 +246,48 @@ class SettingsPage(QWidget):
         self.phone_receiver.setStyleSheet(build_group_style())
         layout.addWidget(self.phone_receiver)
 
+        backups = QGroupBox("备份与恢复")
+        backups.setStyleSheet(build_group_style())
+        backup_layout = QVBoxLayout(backups)
+        backup_layout.setContentsMargins(16, 20, 16, 16)
+        backup_layout.setSpacing(10)
+        self.backup_status = QLabel()
+        self.backup_status.setTextFormat(Qt.PlainText)
+        self.backup_status.setWordWrap(True)
+        backup_layout.addWidget(self.backup_status)
+        secondary_row = QHBoxLayout()
+        secondary_label = QLabel("第二备份位置")
+        self.edit_secondary_backup = QLineEdit(self.config.get("secondary_backup_dir", ""))
+        self.edit_secondary_backup.setPlaceholderText("可选，留空关闭")
+        self.edit_secondary_backup.setToolTip(f"备份保存到所选位置的 {SECONDARY_BACKUP_FOLDER} 子目录。")
+        secondary_label.setBuddy(self.edit_secondary_backup)
+        btn_secondary = QPushButton("选择目录")
+        btn_secondary.clicked.connect(self._choose_secondary_backup)
+        secondary_row.addWidget(secondary_label)
+        secondary_row.addWidget(self.edit_secondary_backup, 1)
+        secondary_row.addWidget(btn_secondary)
+        backup_layout.addLayout(secondary_row)
+        backup_actions = QHBoxLayout()
+        self.btn_backup_now = QPushButton("立即备份")
+        btn_backup_dir = QPushButton("打开备份目录")
+        self.btn_restore = QPushButton("恢复到新目录")
+        for button, action in (
+            (self.btn_backup_now, self._backup_now),
+            (btn_backup_dir, self._open_backup_dir),
+            (self.btn_restore, self._restore_backup),
+        ):
+            button.setStyleSheet(ui_style.get_button_secondary_style())
+            button.clicked.connect(action)
+            backup_actions.addWidget(button)
+        backup_actions.addStretch()
+        backup_layout.addLayout(backup_actions)
+        self.btn_backup_now.setToolTip("保存数据库、配置、报表、手机归档和分类等本地数据。")
+        self.btn_restore.setToolTip("将备份解出为独立的数据目录，供换机或核对使用。")
+        self.btn_backup_now.setEnabled(self.background_tasks is not None)
+        self.btn_restore.setEnabled(self.background_tasks is not None)
+        self._refresh_backup_status()
+        layout.addWidget(backups)
+
         # ── Data management ──
         g3 = QGroupBox("数据维护")
         g3.setStyleSheet(build_group_style())
@@ -278,16 +337,65 @@ class SettingsPage(QWidget):
         if self.background_tasks is not None:
             completed = getattr(self.background_tasks, "task_completed", None)
             failed = getattr(self.background_tasks, "task_failed", None)
+            cancelled = getattr(self.background_tasks, "task_cancelled", None)
             if completed is not None:
                 completed.connect(self._on_background_task_completed)
             if failed is not None:
                 failed.connect(self._on_background_task_failed)
+            if cancelled is not None:
+                cancelled.connect(self._on_background_task_cancelled)
 
     def activate(self, force: bool = False) -> None:
         self.phone_receiver.refresh()
 
     def show_phone_receiver(self) -> None:
         self.scroll.ensureWidgetVisible(self.phone_receiver, 0, 20)
+
+    def _refresh_backup_status(self) -> None:
+        backup = latest_backup(self.paths)
+        if backup is not None:
+            try:
+                saved = datetime.fromtimestamp(backup.stat().st_mtime)
+                self.backup_status.setText(f"最近备份 {saved:%Y-%m-%d %H:%M} · DayLens 运行时每天自动备份")
+                self.backup_status.setToolTip(str(backup))
+                return
+            except OSError:
+                pass
+        self.backup_status.setText("DayLens 运行时每天自动备份。")
+        self.backup_status.setToolTip(str(self.paths.backups_dir))
+
+    def _backup_now(self) -> None:
+        secondary_dir = self.config.get("secondary_backup_dir", "")
+        if self.background_tasks is not None and self.background_tasks.submit(
+            MANUAL_BACKUP_JOB, lambda: create_backup_with_secondary(self.paths, self.config_path, secondary_dir)
+        ):
+            self.btn_backup_now.setEnabled(False)
+            self.backup_status.setText("正在备份…")
+
+    def _choose_secondary_backup(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "选择第二备份位置", self.edit_secondary_backup.text())
+        if selected:
+            self.edit_secondary_backup.setText(str(Path(selected)))
+
+    def _open_backup_dir(self) -> None:
+        try:
+            self.paths.backups_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(self.paths.backups_dir))
+        except OSError as error:
+            QMessageBox.warning(self, "无法打开备份目录", str(error))
+
+    def _restore_backup(self) -> None:
+        if self.background_tasks is None:
+            return
+        source = QFileDialog.getExistingDirectory(self, "选择包含 usage.db 的备份目录", str(self.paths.backups_dir))
+        if not source:
+            return
+        output = QFileDialog.getExistingDirectory(self, "选择恢复副本的存放位置", str(self.paths.backups_dir.parent))
+        if output and self.background_tasks.submit(
+            RESTORE_BACKUP_JOB, lambda: restore_backup_copy(Path(source), Path(output))
+        ):
+            self.btn_restore.setEnabled(False)
+            self.backup_status.setText("正在生成恢复副本…")
 
     def _load_config(self):
         try:
@@ -301,6 +409,7 @@ class SettingsPage(QWidget):
         idle_threshold = self.spin_idle.value()
         try:
             requested_db_path = settings_service.normalize_database_path(self.edit_db.text())
+            settings_service.preflight_database_selection(self.db_path, requested_db_path)
         except Exception as exc:
             QMessageBox.warning(self, "保存失败", str(exc))
             return
@@ -319,8 +428,11 @@ class SettingsPage(QWidget):
                 sample_interval=sample_interval,
                 idle_threshold=idle_threshold,
                 startup_enabled=startup_enabled,
+                watchdog_enabled=self.chk_watchdog.isChecked(),
+                defer_database_switch=requires_restart,
                 new_db_path=requested_db_path,
                 obsidian_output_path=self.edit_obsidian.text().strip(),
+                secondary_backup_dir=self.edit_secondary_backup.text().strip(),
                 weekday_entertainment_limit_minutes=(
                     self.spin_weekday_entertainment.value()
                 ),
@@ -335,10 +447,11 @@ class SettingsPage(QWidget):
         self.config_saved.emit(self.config)
 
         if requires_restart:
+            self.pending_database_path = requested_db_path
             QMessageBox.information(
                 self,
                 "设置已保存",
-                "数据库路径已更改，DayLens 将自动重启以切换到新数据库。",
+                "DayLens 将安全保存当前记录，然后重启并切换数据库。",
             )
             self.restart_requested.emit()
             return
@@ -348,7 +461,7 @@ class SettingsPage(QWidget):
             self.worker.update_settings(self.config)
 
         self.phone_receiver.refresh()
-        QMessageBox.information(self, "成功", "设置已保存，采样间隔和空闲阈值已实时生效。")
+        QMessageBox.information(self, "成功", "设置已保存。")
 
     @staticmethod
     def _get_startup_link_path() -> str:
@@ -490,6 +603,18 @@ class SettingsPage(QWidget):
         )
 
     def _on_background_task_completed(self, key: str, result: object) -> None:
+        if key in {DAILY_BACKUP_JOB, MANUAL_BACKUP_JOB, RESTORE_BACKUP_JOB}:
+            self._on_background_task_cancelled(key)
+            self._refresh_backup_status()
+            if key == RESTORE_BACKUP_JOB:
+                QMessageBox.information(self, "恢复副本已生成", f"已恢复到\n{result}\n\n换机时可将此目录用作数据来源。")
+            elif isinstance(result, BackupResult):
+                if result.secondary_error:
+                    self.backup_status.setText(f"本机已备份，第二份未完成 · {result.secondary_error}")
+                elif result.secondary:
+                    self.backup_status.setText("本机和第二备份位置均已保存")
+                    self.backup_status.setToolTip(f"{result.primary}\n{result.secondary}")
+            return
         if key == self._quality_inspect_key:
             self.btn_quality.setEnabled(True)
             self.btn_quality.setText("预览并修复数据")
@@ -514,18 +639,39 @@ class SettingsPage(QWidget):
                     QMessageBox.warning(self, "修复失败", str(exc))
 
     def _on_background_task_failed(self, key: str, error: str) -> None:
+        if key in {DAILY_BACKUP_JOB, MANUAL_BACKUP_JOB, RESTORE_BACKUP_JOB}:
+            self._on_background_task_cancelled(key)
+            self.backup_status.setText(f"{'恢复' if key == RESTORE_BACKUP_JOB else '备份'}失败 · {error}")
+            return
         if key not in {self._quality_inspect_key, self._quality_repair_key}:
             return
         self.btn_quality.setEnabled(True)
         self.btn_quality.setText("预览并修复数据")
         QMessageBox.warning(self, "数据质量任务失败", error)
 
+    def _on_background_task_cancelled(self, key: str) -> None:
+        if key == MANUAL_BACKUP_JOB:
+            self.btn_backup_now.setEnabled(True)
+            self._refresh_backup_status()
+        elif key == RESTORE_BACKUP_JOB:
+            self.btn_restore.setEnabled(True)
+            self._refresh_backup_status()
+
     def _clean_old(self):
+        try:
+            cutoff, covered, retained = settings_service.preview_old_logs(self.db_path, days=30)
+        except Exception as error:
+            QMessageBox.warning(self, "无法预览清理", str(error))
+            return
         reply = QMessageBox.question(
-            self, "确认清理", "将删除 30 天前的采样记录，汇总数据不受影响。\n确定继续？",
+            self, "确认清理", f"{cutoff} 之前可清理 {covered} 条重复采样，保留 {retained} 条仍参与统计的采样。\n确定继续？",
             QMessageBox.Yes | QMessageBox.No
         )
         if reply != QMessageBox.Yes:
             return
-        cutoff = settings_service.cleanup_old_logs(self.db_path, days=30)
-        QMessageBox.information(self, "完成", f"已清理 {cutoff} 之前的记录。")
+        try:
+            deleted, retained = settings_service.cleanup_old_logs(self.db_path, cutoff=cutoff)
+        except Exception as error:
+            QMessageBox.warning(self, "清理失败", str(error))
+            return
+        QMessageBox.information(self, "完成", f"已清理 {deleted} 条采样，保留 {retained} 条。")

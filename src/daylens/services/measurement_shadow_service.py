@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
+import time
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -31,15 +34,21 @@ def _empty_state(now: datetime) -> dict:
     }
 
 
+LOGGER = logging.getLogger(__name__)
+
+
 class MeasurementShadowRecorder:
     """Accumulate only numeric/source aggregates; never activity identity."""
 
-    def __init__(self, path, *, flush_every=60, now=datetime.now):
+    def __init__(self, path, *, flush_every=60, now=datetime.now, deferred=False):
         self.path = Path(path)
         self._flush_every = max(1, int(flush_every))
         self._now = now
         self._lock = threading.Lock()
         self._dirty = 0
+        self._deferred = deferred
+        self._writer = None
+        self._retry_at = 0.0
         self._state = self._load()
 
     def _load(self) -> dict:
@@ -88,8 +97,31 @@ class MeasurementShadowRecorder:
         if not self._dirty:
             return
         self._state["updated_at"] = self._now().isoformat(timespec="seconds")
+        if self._deferred:
+            if self._writer is not None or time.monotonic() < self._retry_at:
+                return
+            snapshot = deepcopy(self._state)
+            self._dirty = 0
+            self._writer = threading.Thread(
+                target=self._write_snapshot, args=(snapshot,), daemon=True,
+                name="daylens-measurement-diagnostics",
+            )
+            self._writer.start()
+            return
         atomic_json(self.path, self._state)
         self._dirty = 0
+
+    def _write_snapshot(self, snapshot: dict) -> None:
+        try:
+            atomic_json(self.path, snapshot)
+        except OSError:
+            LOGGER.warning("Unable to write measurement diagnostics", exc_info=True)
+            with self._lock:
+                self._retry_at = time.monotonic() + 60
+                self._dirty = max(self._dirty, self._flush_every)
+        finally:
+            with self._lock:
+                self._writer = None
 
     def close(self) -> None:
         with self._lock:

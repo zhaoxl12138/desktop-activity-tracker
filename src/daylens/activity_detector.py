@@ -17,8 +17,6 @@ def get_idle_seconds():
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
         return 0.0
     tick_count = ctypes.windll.kernel32.GetTickCount()
-    elapsed_ms = tick_count - lii.dwTime
-    # Handle tick counter wraparound (~49.7 days)
-    if elapsed_ms < 0:
-        elapsed_ms = 0
+    # Both Win32 values are DWORDs, including when ctypes returns a signed int.
+    elapsed_ms = (tick_count - lii.dwTime) & 0xFFFFFFFF
     return elapsed_ms / 1000.0

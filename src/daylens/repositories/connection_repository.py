@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
-from contextlib import contextmanager
+import time
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 WAL_CHECKPOINT_INTERVAL = 100
 
@@ -17,6 +19,35 @@ _read_snapshots = threading.local()
 
 class TrackedConnection(sqlite3.Connection):
     """SQLite connection subclass that can keep lightweight runtime state."""
+
+
+def validate_database_file(path) -> None:
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        if not connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('activity_sessions','activity_logs')"
+        ).fetchone():
+            raise ValueError("该文件不包含 DayLens 记录表。")
+
+
+def snapshot_database(source, destination) -> None:
+    """Copy committed SQLite data, including WAL transactions, into a new file."""
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    uri = Path(source).resolve().as_uri() + "?mode=ro"
+    deadline = time.monotonic() + 15
+
+    def check_deadline(_status, _remaining, _total):
+        if time.monotonic() > deadline:
+            raise TimeoutError("数据库正在忙，备份将在稍后重试。")
+
+    with closing(sqlite3.connect(uri, uri=True, timeout=3)) as original:
+        with closing(sqlite3.connect(destination)) as copied:
+            original.backup(copied, pages=256, progress=check_deadline)
+            if copied.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise ValueError("备份未通过数据库完整性检查。")
+    validate_database_file(destination)
 
 
 SCHEMA = """

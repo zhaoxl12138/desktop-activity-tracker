@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
+import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -50,6 +52,14 @@ def _select_rows(table: QTableWidget, rows: list[int]) -> None:
         )
 
 
+def _wait_for_sync(app, page):
+    deadline = time.monotonic() + 3
+    while page._sync_in_progress and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.005)
+    assert not page._sync_in_progress
+
+
 def test_sync_copy_failure_is_not_reported_as_success(tmp_path, monkeypatch):
     from daylens import exporter
     app = _app()
@@ -58,14 +68,17 @@ def test_sync_copy_failure_is_not_reported_as_success(tmp_path, monkeypatch):
     page = ReportsPage(str(tmp_path / "usage.db"), str(reports), str(tmp_path / "vault"))
     page.activate()
     page.tab_daily.selectRow(0)
-    messages = []
     def fail(*_a, **_k):
         raise PermissionError("destination unavailable")
-    monkeypatch.setattr(exporter.shutil, "copy2", fail)
-    monkeypatch.setattr(QMessageBox, "information", lambda *_a: messages.append("success"))
-    monkeypatch.setattr(QMessageBox, "warning", lambda *_a: messages.append("failure"))
-    page._sync_selected()
-    assert messages == ["failure"]
+    with monkeypatch.context() as patch:
+        patch.setattr(exporter.shutil, "copy2", fail)
+        page._sync_selected()
+        _wait_for_sync(app, page)
+    assert page.tab_daily.item(0, 4).text() == "同步失败"
+    assert page.btn_sync_selected.text() == "重试同步"
+    page.btn_sync_selected.click()
+    _wait_for_sync(app, page)
+    assert page.tab_daily.item(0, 4).text() == "已同步"
     page.close()
     app.processEvents()
 
@@ -448,6 +461,7 @@ def test_download_uses_selected_report_and_save_path(tmp_path: Path, monkeypatch
 
 
 def test_double_click_and_sync_use_selected_report(tmp_path: Path, monkeypatch):
+    from daylens.gui.pages import reports as page_module
     reports_dir = tmp_path / "reports"
     source = _create_report(reports_dir, "daily", "2026-06-24.md")
     opened = []
@@ -455,9 +469,9 @@ def test_double_click_and_sync_use_selected_report(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(reports_service, "open_report", lambda path: opened.append(path))
     monkeypatch.setattr(
-        reports_service,
-        "sync_report_to_obsidian",
-        lambda path, obsidian_path: synced.append((path, obsidian_path)),
+        page_module,
+        "sync_managed_report",
+        lambda path, obsidian_path, _reports_dir: synced.append((path, obsidian_path)),
     )
     monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: None)
 
@@ -472,13 +486,73 @@ def test_double_click_and_sync_use_selected_report(tmp_path: Path, monkeypatch):
 
     page.tab_daily.selectRow(0)
     app.processEvents()
-    item = page.tab_daily.item(0, 0)
-    page.tab_daily.itemDoubleClicked.emit(item)
+    page.tab_daily.itemDoubleClicked.emit(page.tab_daily.item(0, 0))
     page.btn_sync_selected.click()
+    _wait_for_sync(app, page)
 
     assert opened == [str(source)]
     assert synced == [(str(source), str(tmp_path / "vault"))]
-    assert item.data(Qt.UserRole)["file_path"] == str(source)
+    assert page.tab_daily.item(0, 0).data(Qt.UserRole)["file_path"] == str(source)
+
+
+def test_report_center_opens_candidate_without_replacing_original(tmp_path, monkeypatch):
+    root = tmp_path / "reports"
+    original = _create_report(root, "daily", "2026-10-28.md", "# 手工编辑的原稿")
+    candidate = _create_report(root, "finals-to-review/daily", "2026-10-28.md", "# 自动生成的终稿")
+    opened = []
+    monkeypatch.setattr(reports_service, "open_report", opened.append)
+    app = _app()
+    page = ReportsPage(str(tmp_path / "usage.db"), str(root))
+    page.show()
+    app.processEvents()
+    page.tab_daily.selectRow(0)
+    assert page.tab_daily.rowCount() == 1
+    assert page.tab_daily.item(0, 4).text() == "待确认"
+    assert not page.btn_sync_selected.isEnabled()
+    page.btn_open_final.click()
+    page.btn_open.click()
+    assert opened == [str(candidate), str(original)]
+    page.close()
+
+
+def test_report_center_approval_saves_originals_and_archives_final(tmp_path, monkeypatch):
+    root = tmp_path / "reports"
+    obsidian = tmp_path / "daylog"
+    name = "2026-10-28.md"
+    original = _create_report(root, "daily", name, "# 原稿")
+    archived = _create_report(obsidian, "2026/2026-10", name, "# 日志里的原稿")
+    candidate = _create_report(root, "finals-to-review/daily", name, "# 自动生成的终稿")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_args: QMessageBox.Yes)
+    app = _app()
+    page = ReportsPage(str(tmp_path / "usage.db"), str(root), str(obsidian))
+    page.show()
+    app.processEvents()
+    page.tab_daily.selectRow(0)
+    page.btn_approve_final.click()
+    _wait_for_sync(app, page)
+
+    assert original.read_bytes() == archived.read_bytes() == candidate.read_bytes()
+    history, = (root / "review-history").iterdir()
+    assert (history / "original.md").read_text(encoding="utf-8") == "# 原稿"
+    assert (history / "obsidian-original.md").read_text(encoding="utf-8") == "# 日志里的原稿"
+    assert page.tab_daily.item(0, 4).text() == "已同步"
+    page.close()
+
+
+def test_report_approval_requires_a_fresh_candidate(tmp_path):
+    from daylens.services.report_finalization import approve_report_candidate
+    from daylens.services.report_sections import report_file_identity
+
+    original = _create_report(tmp_path, "daily", "2026-10-28.md", "# 原稿")
+    candidate = _create_report(tmp_path, "finals-to-review/daily", "2026-10-28.md", "# 终稿")
+    reviewed = report_file_identity(candidate)
+    candidate.write_text("# 新生成的终稿", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="终稿已更新"):
+        approve_report_candidate(original, candidate, tmp_path, "", reviewed)
+
+    assert original.read_text(encoding="utf-8") == "# 原稿"
+    assert not (tmp_path / "review-history").exists()
 
 
 def test_selecting_multiple_reports_updates_batch_state(tmp_path: Path):

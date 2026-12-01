@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import copy
+import json
+from pathlib import Path
 from datetime import datetime, timedelta
 
 import yaml
 
-from .. import database, get_app_root
+from .. import database, get_app_root, get_data_dir
 from ..runtime import resolve_release_exe_path
 from ..utils import load_user_config, save_user_config
 
@@ -35,7 +37,7 @@ def load_page_config(config_path: str, db_path: str) -> dict:
 
     user_config = load_user_config()
     if isinstance(user_config, dict):
-        for key in ("obsidian_output_path", "theme", "db_path"):
+        for key in ("obsidian_output_path", "theme", "db_path", "secondary_backup_dir"):
             if key in user_config and user_config[key]:
                 config[key] = user_config[key]
 
@@ -49,6 +51,55 @@ def load_page_config(config_path: str, db_path: str) -> dict:
     return config
 
 
+def preflight_database_selection(current_path: str, selected_path: str) -> None:
+    from .bootstrap_runtime_service import resolve_runtime_paths
+    from .restart_service import database_path_changed
+    from .session_recovery_service import SessionRecoverySpool
+
+    if not database_path_changed(current_path, selected_path):
+        return
+    paths = resolve_runtime_paths({"db_path": selected_path})
+    if paths.database.is_dir():
+        raise ValueError("请选择数据库文件。")
+    if paths.database.exists():
+        database.validate_database_file(paths.database)
+    SessionRecoverySpool(paths.database, recovery_path=paths.recovery_file).load_sessions()
+    parent = next(path for path in paths.database.parents if path.exists())
+    if not parent.is_dir():
+        raise ValueError("数据库目录不可用。")
+
+
+def _database_switch_file() -> Path:
+    return Path(get_data_dir()) / "database-switch.json"
+
+
+def commit_database_switch(current: str, selected: str) -> None:
+    from .intelligence_state import atomic_json
+
+    preflight_database_selection(current, selected)
+    atomic_json(_database_switch_file(), {"version": 1, "previous": current, "selected": selected})
+    save_user_config({"db_path": selected})
+
+
+def finish_database_switch(active: str, *, rollback: bool = False) -> bool:
+    from .restart_service import database_path_changed
+
+    marker = _database_switch_file()
+    try:
+        state = json.loads(marker.read_text(encoding="utf-8"))
+        if state.get("version") != 1 or database_path_changed(active, state["selected"]):
+            return False
+        previous = state["previous"]
+        if not isinstance(previous, str) or not os.path.isabs(previous):
+            return False
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False
+    if rollback:
+        save_user_config({"db_path": previous})
+    marker.unlink(missing_ok=True)
+    return True
+
+
 def save_page_config(
     *,
     config_path: str,
@@ -59,6 +110,9 @@ def save_page_config(
     startup_enabled: bool,
     new_db_path: str,
     obsidian_output_path: str,
+    secondary_backup_dir: str | None = None,
+    watchdog_enabled: bool | None = None,
+    defer_database_switch: bool = False,
     weekday_entertainment_limit_minutes: int = 60,
     weekend_entertainment_limit_minutes: int = 120,
 ) -> dict:
@@ -70,7 +124,13 @@ def save_page_config(
     updated["idle_threshold_seconds"] = idle_threshold
     updated["db_path"] = normalized_db_path
     updated["startup_enabled"] = startup_enabled
+    if watchdog_enabled is not None:
+        updated["watchdog_enabled"] = watchdog_enabled
     updated["obsidian_output_path"] = obsidian_output_path
+    if secondary_backup_dir is not None:
+        if secondary_backup_dir and not Path(secondary_backup_dir).is_absolute():
+            raise ValueError("请输入第二备份位置的完整路径，或留空关闭。")
+        updated["secondary_backup_dir"] = secondary_backup_dir
     updated["theme"] = updated.get("theme", "dark")
     updated["weekday_entertainment_limit_minutes"] = max(
         0, min(720, int(weekday_entertainment_limit_minutes))
@@ -83,17 +143,21 @@ def save_page_config(
     tracker["sample_interval_seconds"] = sample_interval
     tracker["idle_threshold_seconds"] = idle_threshold
 
-    effective_db_path = updated.get("db_path", db_path)
+    effective_db_path = db_path if defer_database_switch else normalized_db_path
+    if defer_database_switch:
+        updated["db_path"] = db_path
     connection = database.init_db(effective_db_path)
     database.close_db(connection)
 
     database.save_settings(effective_db_path, updated)
     persisted = {
         key: updated[key]
-        for key in ("obsidian_output_path", "theme", "db_path")
+        for key in ("obsidian_output_path", "theme", "db_path", "secondary_backup_dir")
         if key in updated and updated[key]
     }
     remove_keys = {"obsidian_output_path"} if not obsidian_output_path else set()
+    if secondary_backup_dir == "":
+        remove_keys.add("secondary_backup_dir")
     save_user_config(persisted, remove_keys=remove_keys)
     return updated
 
@@ -129,9 +193,13 @@ def toggle_startup_shortcut(enable: bool, exe_path: str, link_path: str | None =
         pass
 
 
-def cleanup_old_logs(db_path: str, days: int = 30) -> str:
+def preview_old_logs(db_path: str, days: int = 30) -> tuple[str, int, int]:
     cutoff = (
         datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days)
     ).strftime("%Y-%m-%d")
-    database.delete_activity_logs_before(db_path, cutoff)
-    return cutoff
+    covered, retained = database.delete_activity_logs_before(db_path, cutoff, preview=True)
+    return cutoff, covered, retained
+
+
+def cleanup_old_logs(db_path: str, *, cutoff: str) -> tuple[int, int]:
+    return database.delete_activity_logs_before(db_path, cutoff)

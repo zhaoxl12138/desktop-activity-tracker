@@ -136,7 +136,7 @@ def _atomic_write_text(filepath: str, content: str) -> None:
         _replace_report_text(filepath, preserve_summary(filepath, content))
 
 
-def _replace_report_text(filepath: str, content: str) -> None:
+def _replace_report_text(filepath: str, content: str | bytes) -> None:
     """Write a report through a same-directory temp file and atomic replace."""
     directory = os.path.dirname(os.path.abspath(filepath))
     os.makedirs(directory, exist_ok=True)
@@ -147,8 +147,8 @@ def _replace_report_text(filepath: str, content: str) -> None:
         dir=directory,
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content.encode("utf-8") if isinstance(content, str) else content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, filepath)
@@ -387,7 +387,7 @@ def export_csv(db_path, date_str, output_dir):
     return filepath
 
 
-def _export_v2(db_path, kind, dates, filepath):
+def _export_v2(db_path, kind, dates, filepath, *, preserve_from=None):
     from .services.report_v2_service import build_context
     from .services.report_v2_renderer import render_report
     model = build_context(db_path, kind, dates)
@@ -399,7 +399,7 @@ def _export_v2(db_path, kind, dates, filepath):
     with REPORT_WRITE_LOCK:
         # Revalidate preserved evidence only on a requested native generation;
         # selection/opening never rewrites old reports or regenerates AI.
-        content = preserve_summary(filepath, content)
+        content = preserve_summary(preserve_from or filepath, content)
         _atomic_write_text(filepath, annotate_summary_freshness(db_path, content))
     return filepath
 
@@ -423,7 +423,7 @@ def _extract_title_key(window_title):
     return window_title[:40]
 
 
-def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False):
+def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False, expected_destination=None):
     """Atomically refresh one calendar-organized report in the vault."""
     if not obsidian_output_path:
         return
@@ -450,6 +450,11 @@ def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False):
         with obsidian_publication_lock(destination), REPORT_WRITE_LOCK:
             if report_file_identity(source) != identity:
                 raise OSError("报告已更新，请重新同步")
+            if expected_destination is not None:
+                from .services.report_finalization import report_digest
+
+                if report_digest(destination) not in {expected_destination, report_digest(source)}:
+                    raise OSError("归档已有改动，已保留原文件")
             os.replace(temporary, destination)
         return str(destination)
     except Exception as e:

@@ -30,8 +30,8 @@ class PhoneReceiverSettings(QGroupBox):
         layout.setContentsMargins(16, 20, 16, 16)
         layout.setSpacing(10)
         source = QLabel(
-            "iPhone 快捷指令每天 00:00 发送昨天的 App 使用时长。Windows 接收后写入 Daylog，"
-            "DayLens 从 00:05 起复制到本地。"
+            "iPhone 快捷指令每天 23:58 发送当天的 App 使用时长。Windows 接收后写入 Daylog，"
+            "DayLens 次日 00:05 起补查，手机使用时间页可手动刷新。"
         )
         source.setWordWrap(True)
         source.setStyleSheet(f"color: {ui_style.COLORS['text_secondary']};")

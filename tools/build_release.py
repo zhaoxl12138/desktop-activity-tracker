@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 
@@ -50,24 +54,41 @@ def _validate_dist_runtime() -> None:
 
 def _running_daylens_pids():
     import psutil
-    return [p.pid for p in psutil.process_iter(['name'])
-            if str(p.info.get('name') or '').casefold() == 'daylens.exe']
+    target = os.path.normcase(str(RELEASE_EXE.resolve()))
+    return [p.pid for p in psutil.process_iter(['exe'])
+            if os.path.normcase(p.info.get('exe') or '') == target]
 
 
-def _stop_running_gracefully() -> None:
+def _active_runtime_paths():
+    sys.path.insert(0, str(ROOT / 'src'))
+    from daylens import database
+    from daylens.app_paths import AppPaths
+    from daylens.runtime import load_config, resolve_config_path
+
+    return AppPaths.from_database(database.get_db_path(load_config(resolve_config_path())))
+
+
+def _read_runtime_state(paths):
+    try:
+        return json.loads((paths.logs_dir / 'runtime-state.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
+def _stop_running_gracefully(paths) -> None:
     """Abort publication unless the application confirms its own safe exit."""
     if not _running_daylens_pids():
         return
-    subprocess.run([str(RELEASE_EXE), 'maintenance-exit'],
-                   capture_output=True, text=True, timeout=50, check=True)
+    if _read_runtime_state(paths).get('pid') not in _running_daylens_pids():
+        raise RuntimeError('无法确认当前安装的记录进程，已取消更新')
+    from daylens.services.maintenance_control import request_exit_and_wait
+    request_exit_and_wait(paths.database.parent)
     deadline = time.monotonic()+5
     while _running_daylens_pids() and time.monotonic()<deadline:
         time.sleep(.1)
     if _running_daylens_pids():
         raise RuntimeError('DayLens未安全退出，发布已停止')
-    state_path = ROOT / 'data' / 'logs' / 'runtime-state.json'
-    import json
-    if json.loads(state_path.read_text(encoding='utf-8')).get('status') != 'clean':
+    if _read_runtime_state(paths).get('status') != 'clean':
         raise RuntimeError('DayLens未确认安全保存，发布已停止')
 
 
@@ -106,19 +127,97 @@ def _remove_directory(path: Path, *, required: bool) -> bool:
     return False
 
 
-def _publish_staging() -> None:
+def _publish_staging(previous=None) -> None:
     """Atomically swap the prepared release, retaining the old version for rollback."""
-    if RELEASE_PREVIOUS_DIR.exists():
+    previous = previous or RELEASE_PREVIOUS_DIR
+    if previous.exists():
         raise RuntimeError('Previous release exists; archive it before publishing')
     if RELEASE_DIR.exists():
-        os.replace(RELEASE_DIR, RELEASE_PREVIOUS_DIR)
+        os.replace(RELEASE_DIR, previous)
     try:
         os.replace(RELEASE_STAGING_DIR, RELEASE_DIR)
     except Exception:
-        if RELEASE_PREVIOUS_DIR.exists() and not RELEASE_DIR.exists():
-            os.replace(RELEASE_PREVIOUS_DIR, RELEASE_DIR)
+        if previous.exists() and not RELEASE_DIR.exists():
+            os.replace(previous, RELEASE_DIR)
         raise
     # Retain the previous program until a separate explicit cleanup operation.
+
+
+def _backup_runtime(paths, suffix):
+    from daylens import get_data_dir
+    from daylens.services.recording_preference import RECORDING_PREFERENCE_FILE
+
+    backup = paths.database.parent / 'backups' / ('before-update-' + suffix)
+    backup.mkdir(parents=True)
+    if paths.database.is_file():
+        with closing(sqlite3.connect(paths.database.as_uri() + '?mode=ro', uri=True)) as source:
+            with closing(sqlite3.connect(backup / 'usage.db')) as destination:
+                source.backup(destination)
+    for path in (paths.recovery_file, paths.reports_dir, paths.phone_archive,
+                 paths.intelligence_dir, paths.database.parent / 'user_config.yaml',
+                 Path(get_data_dir()) / RECORDING_PREFERENCE_FILE,
+                 ROOT / 'data' / 'user_config.yaml', ROOT / 'config' / 'config.yaml'):
+        if not path.exists():
+            continue
+        destination = backup / path.name
+        if destination.exists():
+            continue
+        if path.is_dir():
+            shutil.copytree(path, destination)
+        else:
+            shutil.copy2(path, destination)
+
+
+def _start_release():
+    return subprocess.Popen([str(RELEASE_EXE)], cwd=RELEASE_DIR,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=subprocess.DETACHED_PROCESS)
+
+
+def _wait_for_recording(paths, process, timeout=30):
+    deadline = time.monotonic() + timeout
+    while process.poll() is None and time.monotonic() < deadline:
+        state = _read_runtime_state(paths)
+        if (state.get('pid') == process.pid and state.get('status') == 'running'
+                and state.get('phase') in {'recording_ready', 'recording_paused'}):
+            return True
+        time.sleep(.2)
+    return False
+
+
+def _deploy_staging():
+    suffix = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+    previous = RELEASE_PREVIOUS_DIR.with_name(RELEASE_PREVIOUS_DIR.name + '-' + suffix)
+    if not (RELEASE_STAGING_DIR / RELEASE_EXE.name).is_file() or previous.exists():
+        raise RuntimeError('无法准备更新目录')
+    for path in (RELEASE_DIR, RELEASE_STAGING_DIR, previous):
+        if path.parent.resolve() != ROOT.resolve() or path.resolve() != path.absolute():
+            raise RuntimeError(f'更新目录无效: {path}')
+    running = bool(_running_daylens_pids())
+    paths = _active_runtime_paths() if running else None
+    if paths is not None:
+        _backup_runtime(paths, suffix)
+        _stop_running_gracefully(paths)
+    try:
+        _publish_staging(previous)
+    except Exception:
+        if running and RELEASE_EXE.exists():
+            _start_release()
+        raise
+    if not running:
+        return
+    try:
+        candidate = _start_release()
+        if not _wait_for_recording(paths, candidate):
+            raise RuntimeError('新版未确认采样成功')
+    except Exception:
+        if _running_daylens_pids():
+            _stop_running_gracefully(paths)
+        failed = RELEASE_STAGING_DIR.with_name('release_failed-' + suffix)
+        os.replace(RELEASE_DIR, failed)
+        os.replace(previous, RELEASE_DIR)
+        _start_release()
+        raise
 
 
 def _copy_dist_to_staging() -> None:
@@ -178,8 +277,7 @@ def build_release(*, publish: bool = True) -> None:
     if not publish:
         print(f"Validated staging release prepared at: {RELEASE_STAGING_DIR}")
         return
-    _stop_running_gracefully()
-    _publish_staging()
+    _deploy_staging()
 
     _create_desktop_shortcut(str(RELEASE_DIR / "DayLens.exe"))
     print(f"Release prepared at: {RELEASE_DIR}")

@@ -62,6 +62,7 @@ def test_save_page_config_initializes_a_new_database(tmp_path, monkeypatch):
         startup_enabled=False,
         new_db_path=str(new_db_path),
         obsidian_output_path="",
+        watchdog_enabled=True,
         weekday_entertainment_limit_minutes=75,
         weekend_entertainment_limit_minutes=0,
     )
@@ -71,3 +72,7 @@ def test_save_page_config_initializes_a_new_database(tmp_path, monkeypatch):
     assert saved["sample_interval_seconds"] == "2"
     assert saved["weekday_entertainment_limit_minutes"] == "75"
     assert saved["weekend_entertainment_limit_minutes"] == "0"
+    assert saved["watchdog_enabled"] == "True"
+    loaded = {}
+    database.merge_db_settings(loaded, str(new_db_path))
+    assert loaded["watchdog_enabled"] is True

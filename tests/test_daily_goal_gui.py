@@ -6,6 +6,31 @@ from datetime import date
 from daylens.services.daily_goal_service import GoalStore
 
 
+def test_goal_page_follows_midnight_only_when_viewing_today(tmp_path, monkeypatch):
+    from daylens.gui.pages import daily_goals
+
+    app = QApplication.instance() or QApplication([])
+    page = daily_goals.DailyGoalsPage(tmp_path)
+    original_day = page.day_picker.date()
+    next_day = original_day.addDays(1)
+    clock = SimpleNamespace(currentDate=lambda: next_day)
+    monkeypatch.setattr(daily_goals, "QDate", clock)
+    refreshed = []
+    page.refresh_requested.connect(refreshed.append)
+    page.activate()
+    assert page.day_picker.date() == next_day
+    assert refreshed == [next_day.toString("yyyy-MM-dd")]
+
+    page.day_picker.setDate(original_day)
+    clock.currentDate = lambda: next_day.addDays(1)
+    assert not page._follow_today()
+    assert page.day_picker.date() == original_day
+    page.deactivate()
+    assert not page._day_timer.isActive()
+    page.close()
+    app.processEvents()
+
+
 def test_goal_card_and_page_render_plan_input_and_missing_evidence(tmp_path):
     from daylens.gui.widgets.daily_goal_widgets import DailyGoalCard
     from daylens.gui.pages.daily_goals import DailyGoalsPage

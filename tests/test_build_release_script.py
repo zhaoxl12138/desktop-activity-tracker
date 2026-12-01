@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import importlib.util
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +32,7 @@ def test_build_release_script_publishes_from_staging_and_keeps_rollback():
     assert "release_previous" in script
     assert "os.replace" in script
     assert "DAYLENS_QT_SMOKE" in script
-    assert "maintenance-exit" in script
+    assert "request_exit_and_wait" in script
     assert "taskkill" not in script
 
 
@@ -64,4 +65,39 @@ def test_runtime_validation_rejects_app_local_ucrt(tmp_path, monkeypatch):
         assert "ucrtbase.dll" in str(exc)
     else:
         raise AssertionError("app-local UCRT contamination was accepted")
+
+
+def test_deploy_preserves_existing_backups_and_restarts_old_app_on_failed_candidate(tmp_path, monkeypatch):
+    module = _load_build_release_module()
+    live, stage, older = (tmp_path / name for name in ("release", "release_staging", "release_previous"))
+    for directory, content in ((live, b"old"), (stage, b"new"), (older, b"older")):
+        directory.mkdir()
+        (directory / "DayLens.exe").write_bytes(content)
+    monkeypatch.setattr(module, "ROOT", tmp_path)
+    monkeypatch.setattr(module, "RELEASE_DIR", live)
+    monkeypatch.setattr(module, "RELEASE_STAGING_DIR", stage)
+    monkeypatch.setattr(module, "RELEASE_PREVIOUS_DIR", older)
+    monkeypatch.setattr(module, "RELEASE_EXE", live / "DayLens.exe")
+    monkeypatch.setattr(module, "_active_runtime_paths", lambda: "active-data")
+    actions = []
+    pids = [42]
+    monkeypatch.setattr(module, "_running_daylens_pids", lambda: pids)
+    monkeypatch.setattr(module, "_backup_runtime", lambda paths, _: actions.append(("backup", paths)))
+
+    def stop(paths):
+        actions.append(("stop", paths))
+        pids.clear()
+
+    def start():
+        actions.append(("start", module.RELEASE_EXE.read_bytes()))
+        pids.append(43)
+
+    monkeypatch.setattr(module, "_stop_running_gracefully", stop)
+    monkeypatch.setattr(module, "_start_release", start)
+    monkeypatch.setattr(module, "_wait_for_recording", lambda *_: False)
+    with pytest.raises(RuntimeError, match="新版未确认采样成功"):
+        module._deploy_staging()
+    assert actions == [("backup", "active-data"), ("stop", "active-data"),
+                       ("start", b"new"), ("stop", "active-data"), ("start", b"old")]
+    assert (older / "DayLens.exe").read_bytes() == b"older"
 

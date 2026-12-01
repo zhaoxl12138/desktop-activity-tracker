@@ -32,9 +32,24 @@ def generate_daily_report(db_path: str, reports_dir: str, obsidian_path: str = "
     return report_path, synced_path
 
 
-def build_tray_tooltip(db_path: str, paused: bool) -> str:
+RECORDING_STATUS_LABELS = {
+    "starting": "正在启动记录",
+    "recovering": "正在恢复记录",
+    "running": "记录中",
+    "paused": "已暂停",
+    "delayed": "正在保存",
+    "sample_delayed": "采样中断",
+    "degraded": "记录待恢复",
+    "stopped": "记录已停止",
+    "fatal": "记录异常",
+}
+
+
+def build_tray_tooltip(db_path: str, paused: bool, *, recording_status: str = "") -> str:
     summary = load_shell_summary(db_path)
-    status = "已暂停" if paused else "记录中"
+    if paused and recording_status not in {"fatal", "stopped"}:
+        recording_status = "paused"
+    status = RECORDING_STATUS_LABELS.get(recording_status, "记录中")
     return (
         "DayLens\n"
         f"有效时间: {fmt_seconds(summary['effective_seconds'])}\n"

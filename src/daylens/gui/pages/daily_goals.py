@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date
 
-from PySide6.QtCore import QDate, Qt, Signal
+from PySide6.QtCore import QDate, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QDateEdit, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QMenu, QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
@@ -102,7 +102,8 @@ class DailyGoalsPage(QWidget):
         self.prev_button.setAccessibleName("前一天")
         self.prev_button.setStyleSheet(_subtle_button_style())
         toolbar.addWidget(self.prev_button)
-        self.day_picker = QDateEdit(QDate.currentDate())
+        self._last_today = QDate.currentDate()
+        self.day_picker = QDateEdit(self._last_today)
         self.day_picker.setDisplayFormat("yyyy年M月d日")
         self.day_picker.setCalendarPopup(True)
         self.day_picker.setAccessibleName("目标日期")
@@ -163,15 +164,30 @@ class DailyGoalsPage(QWidget):
         body.addWidget(self.card_host)
         self.empty_state.hide()
         self.card_host.hide()
+        self._day_timer = QTimer(self)
+        self._day_timer.setInterval(30_000)
+        self._day_timer.timeout.connect(self._follow_today)
 
     def selected_day(self) -> str:
         return self.day_picker.date().toString("yyyy-MM-dd")
 
     def activate(self, force: bool = False) -> None:
-        self.refresh_requested.emit(self.selected_day())
+        if not self._day_timer.isActive():
+            self._day_timer.start()
+        if not self._follow_today():
+            self.refresh_requested.emit(self.selected_day())
 
     def deactivate(self) -> None:
-        pass
+        self._day_timer.stop()
+
+    def _follow_today(self) -> bool:
+        today = QDate.currentDate()
+        previous = self._last_today
+        self._last_today = today
+        if today != previous and self.day_picker.date() == previous:
+            self.day_picker.setDate(today)
+            return True
+        return False
 
     def set_available_tasks(self, model: dict) -> None:
         if model.get("day") == self.selected_day():

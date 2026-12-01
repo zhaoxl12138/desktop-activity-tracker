@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import logging
 import sys
 import time
+from dataclasses import replace
 from datetime import date, datetime, time as clock_time
 
 from PySide6.QtCore import QSize, Qt, QTimer
@@ -30,6 +32,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..utils import fmt_seconds
+from ..services.backup_service import (
+    DAILY_BACKUP_JOB, create_backup_with_secondary, daily_backup_exists,
+)
 from ..services.dashboard_service import load_today_snapshot, resolve_display_name
 from ..services.daily_observation import (
     candidate_observations,
@@ -37,12 +42,15 @@ from ..services.daily_observation import (
     load_daily_observation,
 )
 from ..services.intelligence_state import load_settings as load_intelligence_settings
-from ..services.phone_usage import find_phone_archive, sync_phone_archive
+from ..services.phone_usage import PhoneArchiveSync, find_phone_archive, sync_phone_archive_status
 from ..services.reports_service import (
     ReportJob,
     execute_report_job,
 )
 from ..services.restart_service import current_launch_command, schedule_restart
+from ..services.settings_service import commit_database_switch, finish_database_switch
+from ..services.shell_service import RECORDING_STATUS_LABELS
+from ..services.watchdog_service import MAX_RECOVERY_ATTEMPTS, RECOVERY_WINDOW_SECONDS
 from ..services.gui_shutdown_service import stop_recording_worker_safely
 from ..services.maintenance_control import consume_request as consume_maintenance_request
 from ..services.maintenance_control import record_result as record_maintenance_result
@@ -117,11 +125,14 @@ class MainWindow(QMainWindow):
         self._sample_revision = 0
         self._live_sample_revision = -1
         self._recording_health = getattr(worker, "health", None)
+        self._worker_recoveries: list[float] = []
+        self._recovering_worker = False
         self._current_nav_key: str | None = None
         self._stats_navigation_override: str | None = None
         self._dashboard_snapshot: DashboardSnapshot | None = None
         self._day_activity_dialog = None
         self._phone_sync_day: date | None = None
+        self._phone_retry_at = 0.0
         self.current_theme = ui_style.apply_theme(self.config.get("theme", "dark"))
         self.background_tasks = BackgroundTaskQueue(parent=self)
         self.background_tasks.task_completed.connect(
@@ -173,6 +184,7 @@ class MainWindow(QMainWindow):
         self.report_schedule_timer = QTimer(self)
         self.report_schedule_timer.timeout.connect(self._check_report_schedule)
         self.report_schedule_timer.timeout.connect(self._check_phone_archive_schedule)
+        self.report_schedule_timer.timeout.connect(self._queue_daily_backup)
         self.report_schedule_timer.start(60000)  # check the 23:00 boundary each minute
         self.daily_report_timer = QTimer(self)
         self.daily_report_timer.timeout.connect(self._auto_generate_daily_report)
@@ -181,8 +193,11 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(10000, self._auto_generate_daily_report)
         QTimer.singleShot(10000, self._queue_phone_archive_sync)
         QTimer.singleShot(15000, self._start_report_backfill)
+        QTimer.singleShot(16000, self._queue_report_finalization)
+        QTimer.singleShot(20000, self._queue_daily_backup)
         self.maintenance_timer = QTimer(self)
         self.maintenance_timer.timeout.connect(self._check_maintenance_request)
+        self.maintenance_timer.timeout.connect(self._check_recording_health)
         self.maintenance_timer.start(1000)
 
     def _init_pages(self) -> None:
@@ -220,7 +235,7 @@ class MainWindow(QMainWindow):
             ),
         }
         self.pages["goals"] = DailyGoalsPage(self.paths.intelligence_dir)
-        self.pages["phone"] = PhoneUsagePage(self.paths.phone_archive)
+        self.pages["phone"] = PhoneUsagePage(self.paths.phone_archive, self.background_tasks)
         self.pages["phone"].refresh_requested.connect(self._queue_phone_archive_sync)
         self.pages["phone"].receiver_settings_requested.connect(self._open_phone_receiver_settings)
         self.pages["stats"] = StatisticsPage(
@@ -427,6 +442,7 @@ class MainWindow(QMainWindow):
         self.btn_pause = QPushButton("暂停记录")
         self.btn_pause.setStyleSheet(ui_style.get_button_secondary_style())
         self.btn_pause.clicked.connect(self._toggle_pause)
+        self._update_pause_button()
         self.btn_pause.setFixedHeight(44)
         self._top_action_layout = QBoxLayout(QBoxLayout.LeftToRight)
         self._top_action_layout.setSpacing(10)
@@ -776,8 +792,53 @@ class MainWindow(QMainWindow):
             health_updated.connect(self._on_recording_health)
 
     def _on_recording_health(self, health) -> None:
+        source = self.sender()
+        if source is not None and source is not self.worker:
+            return
+        if source is self.worker:
+            health = self.worker.health
+        self._show_recording_health(health)
+
+    def _show_recording_health(self, health) -> None:
+        previous = getattr(self._recording_health, "status", None)
         self._recording_health = health
         self._update_recording_health_ui()
+        tray = getattr(self, "tray", None)
+        if tray is not None and previous != health.status:
+            tray.recording_health_changed(health.status)
+
+    def _check_recording_health(self) -> None:
+        worker = self.worker
+        health = getattr(worker, "health", None)
+        if health is None or not hasattr(worker, "isRunning"):
+            return
+        if worker.isRunning():
+            stale = getattr(worker, "sampling_is_stale", None)
+            if (stale and stale() and health.status not in {"fatal", "sample_delayed"}
+                    and getattr(self._recording_health, "status", "") != "sample_delayed"):
+                self._show_recording_health(replace(health, status="sample_delayed"))
+            return
+        if health.status not in {"fatal", "stopped"} or self._recovering_worker:
+            return
+        if (not self.config.get("watchdog_enabled") or not health.shutdown_safe
+                or health.pending_persists or health.recovery_status == "failed" or worker.is_paused()):
+            return
+        now = time.monotonic()
+        self._worker_recoveries[:] = [t for t in self._worker_recoveries if now - t < RECOVERY_WINDOW_SECONDS]
+        if len(self._worker_recoveries) >= MAX_RECOVERY_ATTEMPTS:
+            return
+        if self._worker_recoveries and now - self._worker_recoveries[-1] < 5:
+            return
+        self._worker_recoveries.append(now)
+        self._recovering_worker = True
+        self._show_recording_health(replace(health, status="recovering"))
+        try:
+            self.worker = self._restore_recording_worker()
+        except Exception:
+            logging.getLogger(__name__).exception("Unable to recover recording worker")
+            self._show_recording_health(health)
+        finally:
+            self._recovering_worker = False
 
     def _show_daily_observation(self) -> None:
         label = getattr(self, "lbl_page_hint", None)
@@ -842,12 +903,15 @@ class MainWindow(QMainWindow):
             status,
             (f"⚪ {status}", ui_style.COLORS["text_muted"]),
         )
+        text = RECORDING_STATUS_LABELS.get(status, text)
+        if status == "degraded" and getattr(health, "pending_persists", 0):
+            text = "写入失败，正在重试"
         error = str(getattr(health, "error", "") or "").strip()
         self.sidebar_record_status.setText(text)
         self.sidebar_record_status.setStyleSheet(
             f"font-size: 13px; color: {color}; font-weight: 600;"
         )
-        if error and hasattr(self.sidebar_record_status, "setToolTip"):
+        if hasattr(self.sidebar_record_status, "setToolTip"):
             self.sidebar_record_status.setToolTip(error)
         top_status = getattr(self, "top_record_status", None)
         if top_status is not None:
@@ -862,6 +926,13 @@ class MainWindow(QMainWindow):
             else "--"
         )
         self.sidebar_sample_time.setText(f"最后采样：{sample_text}")
+        last_persist_at = getattr(health, "last_persist_at", None)
+        persist_text = last_persist_at.strftime("%H:%M:%S") if last_persist_at else "--"
+        if hasattr(self.sidebar_sample_time, "setToolTip"):
+            self.sidebar_sample_time.setToolTip(f"最后落盘：{persist_text}")
+        live_page = getattr(self, "pages", {}).get("live")
+        if live_page is not None:
+            live_page.show_recording_status(text if status != "running" else "", error)
 
     def _update_sidebar_status_card(self) -> None:
         if not hasattr(self, "sidebar_record_value"):
@@ -887,26 +958,25 @@ class MainWindow(QMainWindow):
         self._update_recording_health_ui()
 
     def _toggle_pause(self) -> None:
+        try:
+            if self.worker.is_paused():
+                self.worker.resume()
+            else:
+                self.worker.pause()
+        except OSError as error:
+            QMessageBox.warning(self, "暂停状态保存失败", f"当前已暂停。请检查数据目录的写入权限。\n{error}")
+        self._update_pause_button()
+        health = getattr(self.worker, "health", None)
+        if health is not None:
+            self._show_recording_health(health)
+
+    def _update_pause_button(self) -> None:
         if self.worker.is_paused():
-            self.worker.resume()
-            self.btn_pause.setText("暂停记录")
-            self.btn_pause.setStyleSheet(ui_style.get_button_secondary_style())
-            text = "记录中"
-            color = ui_style.COLORS["success_green"]
-        else:
-            self.worker.pause()
             self.btn_pause.setText("继续记录")
             self.btn_pause.setStyleSheet(ui_style.get_button_primary_style())
-            text = "已暂停"
-            color = ui_style.COLORS["warning_yellow"]
-
-        prefix = "🟢" if self.worker.is_paused() is False else "🟡"
-        self.sidebar_record_status.setText(f"{prefix} {text}")
-        self.sidebar_record_status.setStyleSheet(
-            f"font-size: 13px; color: {color}; font-weight: 600;"
-        )
-        self.top_record_status.setText(text)
-        self.top_record_status.set_kind("success" if not self.worker.is_paused() else "warning")
+        else:
+            self.btn_pause.setText("暂停记录")
+            self.btn_pause.setStyleSheet(ui_style.get_button_secondary_style())
 
     def _on_dashboard_snapshot(self, snapshot: DashboardSnapshot) -> None:
         if not isinstance(snapshot, DashboardSnapshot):
@@ -1021,6 +1091,9 @@ class MainWindow(QMainWindow):
         """Periodically check if weekly/monthly reports should be auto-generated."""
         try:
             now = time.time()
+            if now - getattr(self, '_last_report_finalization', 0) >= 300:
+                if self._queue_report_finalization():
+                    self._last_report_finalization = now
             last = getattr(self, '_last_report_gen', 0)
             # Debounce repeated signals while still checking each minute.
             if now - last < 50:
@@ -1039,6 +1112,26 @@ class MainWindow(QMainWindow):
             print(f"[AutoReport] Error: {e}", file=sys.stderr)
             traceback.print_exc()
 
+    def _queue_report_finalization(self) -> bool:
+        job = ReportJob("finalize", self.db_path, self.reports_dir, self._live_obsidian_path())
+        return self.background_tasks.submit(job.key, lambda: execute_report_job(job))
+
+    def _queue_daily_backup(self) -> None:
+        now = time.monotonic()
+        today = date.today()
+        if today == getattr(self, "_last_backup_day", None) or now < getattr(self, "_backup_retry_at", 0):
+            return
+        secondary_dir = self.config.get("secondary_backup_dir", "")
+        if not secondary_dir and daily_backup_exists(self.paths, today):
+            self._last_backup_day = today
+            return
+        if self.background_tasks.submit(
+            DAILY_BACKUP_JOB,
+            lambda: create_backup_with_secondary(self.paths, self.config_path, secondary_dir, today=today),
+        ):
+            self._backup_request = (today, secondary_dir)
+            self._backup_retry_at = now + 600
+
     def _auto_generate_daily_report(self):
         """Refresh today's report hourly without interrupting the GUI."""
         job = ReportJob(
@@ -1053,20 +1146,18 @@ class MainWindow(QMainWindow):
         now = datetime.now()
         day = now.date()
         if now.time() >= clock_time(0, 5) and day != self._phone_sync_day:
-            if self._queue_phone_archive_sync():
-                self._phone_sync_day = day
+            if time.monotonic() >= self._phone_retry_at and self._queue_phone_archive_sync():
+                self._phone_retry_at = time.monotonic() + 300
 
     def _queue_phone_archive_sync(self) -> bool:
         obsidian_path = self._live_obsidian_path()
-        if not obsidian_path:
-            return False
         archive = self.paths.phone_archive
+        today = date.today()
 
         def copy_records():
             source = find_phone_archive(obsidian_path)
-            if source is None:
-                return 0
-            return sync_phone_archive(source, archive, date.today())
+            result = sync_phone_archive_status(source, archive, today)
+            return today, result
 
         return self.background_tasks.submit("phone:sync", copy_records)
 
@@ -1081,6 +1172,21 @@ class MainWindow(QMainWindow):
 
     def _on_background_task_completed(self, key: str, result: object) -> None:
         import sys
+
+        if key == DAILY_BACKUP_JOB:
+            logger = logging.getLogger(__name__)
+            logger.info("Daily backup saved: %s", result.primary)
+            if result.secondary_error:
+                logger.warning("Secondary backup pending: %s", result.secondary_error)
+            elif result.secondary:
+                logger.info("Secondary backup saved: %s", result.secondary)
+            if self._backup_request != (date.today(), self.config.get("secondary_backup_dir", "")):
+                self._backup_retry_at = 0
+                QTimer.singleShot(0, self._queue_daily_backup)
+            elif not result.secondary_error:
+                self._last_backup_day = self._backup_request[0]
+                self._backup_retry_at = 0
+            return
 
         if key.startswith("goal:load:"):
             from ..services.daily_goal_service import GoalStore
@@ -1101,8 +1207,13 @@ class MainWindow(QMainWindow):
             self._show_daily_observation()
             return
         if key == "phone:sync":
-            if result:
-                self.pages["phone"].archive_changed()
+            day, status = result
+            if isinstance(status, PhoneArchiveSync):
+                if status.ready:
+                    self._phone_sync_day = day
+                self.pages["phone"].set_sync_status(status)
+                if status.copied:
+                    self.pages["phone"].archive_changed()
             return
         if key == "report:quick":
             button = getattr(self, "btn_report", None)
@@ -1131,14 +1242,18 @@ class MainWindow(QMainWindow):
                 file=sys.stderr,
             )
             return
-        if key in {"report:daily", "report:periodic"}:
+        if key in {"report:daily", "report:periodic", "report:finalize"}:
             data = result if isinstance(result, dict) else {}
             for filepath in data.get("generated_paths", []):
-                print(f"[AutoReport] Generated: {filepath}", file=sys.stderr)
+                logging.getLogger(__name__).info("Automatic report generated: %s", filepath)
             for failure in data.get("sync_failures", []):
-                print(f"[AutoReport] Obsidian sync failed: {failure['path']}: {failure['error']}", file=sys.stderr)
+                logging.getLogger(__name__).warning("Automatic report operation pending: %s: %s",
+                                                   failure['path'], failure['error'])
 
     def _on_background_task_failed(self, key: str, error: str) -> None:
+        if key == DAILY_BACKUP_JOB:
+            logging.getLogger(__name__).warning("Daily backup pending: %s", error)
+            return
         if key == "report:quick":
             button = getattr(self, "btn_report", None)
             if button is not None:
@@ -1155,7 +1270,12 @@ class MainWindow(QMainWindow):
         return self.config.get("obsidian_output_path", "").strip()
 
     def _apply_saved_config(self, config: dict) -> None:
+        previous_secondary = getattr(self, "config", {}).get("secondary_backup_dir", "")
         self.config = config
+        if previous_secondary != config.get("secondary_backup_dir", ""):
+            self._last_backup_day = None
+            self._backup_retry_at = 0
+            QTimer.singleShot(0, self._queue_daily_backup)
         MainWindow._show_daily_observation(self)
         refresh = getattr(self, 'dashboard_refresh', None)
         invalidate = getattr(refresh, 'invalidate_context', None)
@@ -1200,10 +1320,20 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot restart safely", result.message)
             return
 
+        settings_page = getattr(self, "pages", {}).get("settings")
+        selected_database = getattr(settings_page, "pending_database_path", None)
         try:
+            if selected_database:
+                commit_database_switch(self.db_path, selected_database)
+                settings_page.pending_database_path = None
             restart_handle.arm()
         except Exception as exc:
             restart_handle.cancel()
+            if selected_database:
+                try:
+                    finish_database_switch(selected_database, rollback=True)
+                except OSError:
+                    logging.getLogger(__name__).exception("Unable to roll back the database setting")
             try:
                 self.worker = self._restore_recording_worker()
             except Exception as restore_exc:
@@ -1309,10 +1439,10 @@ class MainWindow(QMainWindow):
             self.db_path,
             self.config,
             paths=self.paths,
+            recording_preference=getattr(self.worker, "recording_preference", None),
         )
         self._connect_recording_worker(replacement)
-        self._recording_health = replacement.health
-        self._update_recording_health_ui()
+        self._show_recording_health(replacement.health)
         for page_key in ("rules", "settings"):
             page = self.pages.get(page_key)
             if page is not None and hasattr(page, "worker"):
@@ -1324,6 +1454,11 @@ class MainWindow(QMainWindow):
         return replacement
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        tray = getattr(self, "tray", None)
+        if tray is not None and tray.tray is None:
+            event.ignore()
+            self.showMinimized()
+            return
         event.ignore()
         self.hide()
 

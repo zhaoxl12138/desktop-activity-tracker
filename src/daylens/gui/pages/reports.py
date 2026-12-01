@@ -24,10 +24,15 @@ from PySide6.QtWidgets import (
 )
 
 from ...services import reports_service
+from ...services.report_archive import obsidian_report_destination
+from ...services.report_finalization import approve_report_candidate, remember_draft, sync_managed_report
 from .. import style as ui_style
 
 
 class ReportsPage(QWidget):
+    _sync_job_key = "report:sync-selected"
+    _approve_job_key = "report:approve-final"
+
     def __init__(self, db_path, reports_dir, obsidian_path="", *, paths=None, background_tasks=None):
         super().__init__()
         self.db_path = db_path
@@ -48,8 +53,12 @@ class ReportsPage(QWidget):
         self.background_tasks = background_tasks or BackgroundTaskQueue(self)
         self._generation_jobs = {}
         self._generation_errors = {}
+        self._sync_in_progress = False
         self.background_tasks.task_completed.connect(self._generation_completed)
         self.background_tasks.task_failed.connect(self._generation_failed)
+        cancelled = getattr(self.background_tasks, "task_cancelled", None)
+        if cancelled is not None:
+            cancelled.connect(self._task_cancelled)
         from ..report_freshness_controller import ReportFreshnessController
         self.freshness_controller = ReportFreshnessController(db_path, reports_dir, self)
         self.freshness_controller.ready.connect(self._apply_freshness)
@@ -247,8 +256,13 @@ class ReportsPage(QWidget):
         layout.addStretch()
         self.btn_download = self._button("下载 Markdown",self._download_selected,primary=True)
         self.btn_open = self._button("打开报告",self._open_selected)
+        self.btn_open_final = self._button("打开待确认终稿", self._open_candidate)
+        self.btn_open_final.hide()
+        self.btn_approve_final = self._button("确认归档终稿", self._approve_candidate)
+        self.btn_approve_final.hide()
         self.btn_sync_selected = self._button("同步到 Obsidian",self._sync_selected)
-        for button in (self.btn_download,self.btn_open,self.btn_sync_selected):
+        for button in (self.btn_download, self.btn_open, self.btn_open_final,
+                       self.btn_approve_final, self.btn_sync_selected):
             layout.addWidget(button)
         self._set_action_enabled(False)
         return frame
@@ -296,12 +310,13 @@ class ReportsPage(QWidget):
 
     def _make_table(self) -> QTableWidget:
         table = QTableWidget()
-        table.setColumnCount(4)
-        table.setHorizontalHeaderLabels(["日期 / 标识", "文件名", "大小", "更新时间"])
+        table.setColumnCount(5)
+        table.setHorizontalHeaderLabels(["日期 / 标识", "文件名", "大小", "更新时间", "归档状态"])
         table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -347,12 +362,18 @@ class ReportsPage(QWidget):
         self._page_results[subdir] = result
         self._report_loaded_at[subdir] = time.monotonic()
         rows = result.rows
+        for report in rows:
+            target = report.get("archive_destination")
+            if target and (not self.obsidian_path or os.path.normcase(os.path.abspath(target)) != os.path.normcase(
+                    os.path.abspath(obsidian_report_destination(report["filename"], self.obsidian_path)))):
+                report["report_status"] = "待同步"
         signature = (
             result.page,
             result.total_pages,
             result.total_count,
             tuple(
-                (row.get("filename"), row.get("size_text"), row.get("modified_text"), row.get('modified_ns'), row.get('size_bytes'))
+                (row.get("file_path"), row.get("modified_ns"), row.get("size_bytes"),
+                 row.get("report_status"), row.get("candidate_identity"), row.get("sync_error"))
                 for row in rows
             ),
         )
@@ -378,6 +399,9 @@ class ReportsPage(QWidget):
                 table.setItem(row_index, 1, QTableWidgetItem(report["filename"]))
                 table.setItem(row_index, 2, QTableWidgetItem(report["size_text"]))
                 table.setItem(row_index, 3, QTableWidgetItem(report["modified_text"]))
+                status = QTableWidgetItem(report.get("report_status", "待同步"))
+                status.setToolTip(report.get("sync_error", ""))
+                table.setItem(row_index, 4, status)
                 table.setRowHeight(row_index, 46)
                 if report.get("file_path") in selected_paths:
                     table.selectionModel().select(
@@ -472,11 +496,11 @@ class ReportsPage(QWidget):
                         f"文件：{report['filename']}",
                         f"大小：{report['size_text']}",
                         f"更新：{report['modified_text']}",
-                        "格式：Markdown",
+                        f"归档：{report.get('report_status', '待同步')}",
                     ]
                 )
             )
-            self.detail_meta.setToolTip(report['filename'])
+            self.detail_meta.setToolTip(report.get("sync_error") or report["filename"])
             self.btn_download.setText("下载 Markdown")
             self._set_action_enabled(True, allow_single_actions=True)
             self._apply_responsive()
@@ -539,8 +563,26 @@ class ReportsPage(QWidget):
 
     def _set_action_enabled(self, enabled: bool, allow_single_actions: bool = True) -> None:
         self.btn_download.setEnabled(enabled)
-        self.btn_open.setEnabled(enabled and allow_single_actions)
-        self.btn_sync_selected.setEnabled(enabled and allow_single_actions)
+        single = enabled and allow_single_actions
+        self.btn_open.setEnabled(single)
+        report = self.selected_report or {}
+        candidate = bool(single and report.get("candidate_path"))
+        has_original = candidate and report.get("file_path") != report.get("candidate_path")
+        self.btn_open.setText("打开原稿" if has_original else "打开报告")
+        self.btn_open.setVisible(not candidate or has_original)
+        self.btn_open_final.setVisible(candidate)
+        self.btn_open_final.setEnabled(candidate)
+        self.btn_approve_final.setVisible(candidate)
+        self.btn_approve_final.setEnabled(candidate and not self._sync_in_progress)
+        self.btn_sync_selected.setEnabled(single and not candidate and not self._sync_in_progress)
+        self.btn_sync_selected.setVisible(not candidate)
+        if self._sync_in_progress:
+            self.btn_sync_selected.setText("正在同步…")
+        elif report.get("report_status") == "同步失败":
+            self.btn_sync_selected.setText("重试同步")
+        else:
+            self.btn_sync_selected.setText("同步到 Obsidian")
+        self.btn_sync_selected.setToolTip("请先打开待确认终稿" if candidate else "")
 
     def _selected_path(self) -> str | None:
         if not self.selected_report:
@@ -607,8 +649,36 @@ class ReportsPage(QWidget):
 
     def _open_selected(self, *_args) -> None:
         file_path = self._selected_path()
-        if not file_path:
+        if file_path:
+            self._open_report_file(file_path)
+
+    def _open_candidate(self) -> None:
+        path = (self.selected_report or {}).get("candidate_path")
+        if path:
+            self._open_report_file(path)
+
+    def _approve_candidate(self) -> None:
+        report = self.selected_report or {}
+        candidate = report.get("candidate_path")
+        identity = report.get("candidate_identity")
+        if not candidate or not identity or self._sync_in_progress:
             return
+        approval = QMessageBox.question(
+            self, "确认归档终稿",
+            f"将 {report['filename']} 的待确认版本设为正式报告。已有原稿和归档版本会先保存副本。\n\n继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if approval != QMessageBox.Yes:
+            return
+        original, destination = report["file_path"], self.obsidian_path
+        if self.background_tasks.submit(self._approve_job_key, lambda: approve_report_candidate(
+            original, candidate, self.reports_dir, destination, identity,
+        )):
+            self._sync_in_progress = True
+            self._set_action_enabled(True)
+            self._set_operation_status("正在确认并归档终稿…")
+
+    def _open_report_file(self, file_path) -> None:
         try:
             reports_service.open_report(file_path)
         except Exception as exc:
@@ -639,8 +709,9 @@ class ReportsPage(QWidget):
         db_path, reports_dir, obsidian = self.db_path, self.reports_dir, self.obsidian_path
         def generate():
             path = generator(db_path,reports_dir)
+            remember_draft(reports_dir, path)
             try:
-                reports_service.sync_report_to_obsidian(path,obsidian)
+                sync_managed_report(path, obsidian, reports_dir)
             except Exception as exc:
                 return {"path": path, "sync_error": str(exc)}
             return path
@@ -669,6 +740,29 @@ class ReportsPage(QWidget):
             completed_name and not pending and not self._generation_errors))
 
     def _generation_completed(self,key,result):
+        if key == self._approve_job_key:
+            self._sync_in_progress = False
+            self.refresh(force_subdir=self._current_subdir())
+            if result.get("sync_error"):
+                message = f"本地终稿已确认 · 同步失败 · {result['sync_error']}"
+            elif result.get("synced_path"):
+                message = "终稿已确认并同步到 Obsidian"
+            else:
+                message = "本地终稿已确认"
+            if result.get("history"):
+                message += f"\n原稿副本保存在 {result['history']}"
+            self._set_operation_status(message)
+            return
+        if key == self._sync_job_key:
+            self._sync_in_progress = False
+            self.refresh(force_subdir=self._current_subdir())
+            self._set_operation_status("已同步到 Obsidian", temporary=True)
+            return
+        if key in {"report:quick", "report:daily", "report:periodic", "report:finalize", "report:backfill"}:
+            summary = result if isinstance(result, dict) else {}
+            if self._is_active and (summary.get("generated_paths") or summary.get("sync_failures") or summary.get("summary")):
+                self.refresh()
+            return
         name = self._generation_jobs.pop(key,None)
         if name is None:
             return
@@ -688,23 +782,32 @@ class ReportsPage(QWidget):
         self._refresh_generation_status(name)
 
     def _generation_failed(self,key,error):
+        if key in {self._sync_job_key, self._approve_job_key}:
+            self._sync_in_progress = False
+            self.refresh(force_subdir=self._current_subdir())
+            action = "确认终稿" if key == self._approve_job_key else "同步"
+            self._set_operation_status(f"{action}失败 · {error}")
+            return
         name = self._generation_jobs.pop(key,None)
         if name is not None:
             self._generation_errors[name] = f"{name}生成失败：{error}"
             self._refresh_generation_status()
 
+    def _task_cancelled(self, key):
+        if key in {self._sync_job_key, self._approve_job_key}:
+            self._sync_in_progress = False
+            self._select_from_table(self.tabs.currentWidget())
+
     def _sync_selected(self) -> None:
         file_path = self._selected_path()
-        if not file_path:
+        if not file_path or self._sync_in_progress or (self.selected_report or {}).get("candidate_path"):
             return
         if not self.obsidian_path:
             QMessageBox.warning(self, "未配置", "请在设置页配置 Obsidian 输出路径。")
             return
-        try:
-            self._sync_one(file_path)
-            QMessageBox.information(self, "同步完成", "选中的报告已同步到 Obsidian。")
-        except Exception as exc:
-            QMessageBox.warning(self, "同步失败", str(exc))
-
-    def _sync_one(self, filepath):
-        return reports_service.sync_report_to_obsidian(filepath, self.obsidian_path)
+        destination = self.obsidian_path
+        if self.background_tasks.submit(
+            self._sync_job_key, lambda: sync_managed_report(file_path, destination, self.reports_dir)
+        ):
+            self._sync_in_progress = True
+            self._set_action_enabled(True)

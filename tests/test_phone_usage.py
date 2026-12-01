@@ -43,6 +43,51 @@ def test_phone_usage_does_not_treat_missing_days_as_zero(tmp_path):
     assert usage.unreadable_days == 0
 
 
+def test_rolling_rankings_count_every_readable_date_including_today(tmp_path, monkeypatch):
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QCheckBox
+
+    from daylens.gui.pages import phone_usage as page_module
+
+    class ClockDate(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 1)
+
+    monkeypatch.setattr(page_module, "date", ClockDate)
+    _write_day(tmp_path, "2026-11-02", "2026-11-02T09:00:00+08:00", "    Older (1小时)")
+    _write_day(tmp_path, "2026-11-27", "2026-11-27T23:58:00+08:00", "    Night (35分钟)")
+    _write_day(tmp_path, "2026-11-28", "2026-11-28T08:42:00+08:00", "    Daytime (2小时)")
+    _write_day(tmp_path, "2026-11-29", "2026-11-30T00:00:01+08:00", "    Night (25分钟)")
+    _write_day(tmp_path, "2026-11-30", "2026-11-30T23:58:00+08:00", "    unreadable")
+    _write_day(tmp_path, "2026-12-01", "2026-12-01T11:30:00+08:00", "    Today (15分钟)")
+    _write_day(tmp_path, "2026-12-02", "2026-12-02T01:00:00+08:00", "    Future (2小时)")
+
+    app = QApplication.instance() or QApplication([])
+    page = page_module.PhoneUsagePage(tmp_path)
+    try:
+        page.period.setCurrentIndex(1)
+        assert "已统计 4/7 天" in page.status.text()
+        assert "1 天无法读取" in page.status.text()
+        assert [page.table.item(row, 1).text() for row in range(page.table.rowCount())] == [
+            "Daytime", "Night", "Today",
+        ]
+        assert page.table.item(1, 2).text() == "1时"
+        assert not page.findChildren(QCheckBox)
+
+        page.period.setCurrentIndex(2)
+        assert "已统计 5/30 天" in page.status.text()
+        assert {page.table.item(row, 1).text() for row in range(page.table.rowCount())} == {
+            "Daytime", "Night", "Today", "Older",
+        }
+    finally:
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+
 def test_sync_phone_archive_copies_updates_and_keeps_local_history(tmp_path):
     source, local = tmp_path / "Daylog", tmp_path / "DayLens"
     day = date(2026, 11, 26)

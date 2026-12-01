@@ -9,6 +9,33 @@ from daylens.app_paths import AppPaths
 from daylens.gui import worker as worker_module
 from daylens.session_tracker import ActivitySession, SessionTracker
 from daylens.services.ai_classification_backfill_service import AiBackfillResult
+from daylens.services.recording_preference import RecordingPreference
+
+
+def test_recording_pause_survives_worker_restart(tmp_path, monkeypatch):
+    preference = RecordingPreference(tmp_path / "recording-preference.json")
+    db_path = str(tmp_path / "usage.db")
+    worker = worker_module.RecordingWorker("config.yaml", db_path, {}, recording_preference=preference)
+    assert not worker.is_paused()
+    worker.pause()
+
+    restarted = worker_module.RecordingWorker("config.yaml", db_path, {}, recording_preference=preference)
+    restarted._set_health("running", ready=True)
+    assert restarted.is_paused() and restarted.health.status == "paused" and restarted.health.ready
+    restarted._on_key_press(None)
+    assert not restarted._keyboard_activity.is_set()
+
+    with monkeypatch.context() as patch:
+        def fail_to_save(_paused):
+            raise OSError("unwritable")
+
+        patch.setattr(preference, "save", fail_to_save)
+        with pytest.raises(OSError):
+            restarted.resume()
+        assert restarted.is_paused()
+
+    restarted.resume()
+    assert not restarted.is_paused() and not preference.is_paused()
 
 
 class TrackerStub:
@@ -1373,6 +1400,7 @@ def test_repeated_sample_failures_report_delay_and_success_recovers():
     assert worker.health.status == "degraded"
 
     clock.now = 5.0
+    worker._last_sample_monotonic = clock.now  # A fresh attempt leaves the success deadline intact.
     worker._record_sample_failure(RuntimeError("foreground unavailable"))
     assert worker.health.status == "sample_delayed"
     assert worker.health.last_sample_at is None

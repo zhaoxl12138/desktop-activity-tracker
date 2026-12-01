@@ -13,6 +13,8 @@ from .repositories.connection_repository import (
     init_shared_read_conn,
     read_conn,
     read_snapshot,
+    snapshot_database,
+    validate_database_file,
 )
 from .repositories.session_repository import (
     insert_activity_log,
