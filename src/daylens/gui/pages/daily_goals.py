@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import date
 
-from PySide6.QtCore import QDate, Qt, QTimer, Signal
+from PySide6.QtCore import QDate, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QDateEdit, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QMenu, QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
@@ -124,16 +124,16 @@ class DailyGoalsPage(QWidget):
         self.today_button = QPushButton("今天")
         self.today_button.setStyleSheet(_subtle_button_style())
         toolbar.addWidget(self.today_button)
-        self.prev_button.clicked.connect(lambda: self.day_picker.setDate(self.day_picker.date().addDays(-1)))
-        self.next_button.clicked.connect(lambda: self.day_picker.setDate(self.day_picker.date().addDays(1)))
-        self.today_button.clicked.connect(lambda: self.day_picker.setDate(QDate.currentDate()))
+        self.prev_button.clicked.connect(self._previous_day)
+        self.next_button.clicked.connect(self._next_day)
+        self.today_button.clicked.connect(self._show_today)
         toolbar.addStretch()
         self.refresh_button = QToolButton()
         self.refresh_button.setText("↻")
         self.refresh_button.setToolTip("刷新所选日期")
         self.refresh_button.setAccessibleName("刷新目标")
         self.refresh_button.setStyleSheet(_subtle_button_style())
-        self.refresh_button.clicked.connect(lambda: self.refresh_requested.emit(self.selected_day()))
+        self.refresh_button.clicked.connect(self._refresh_current_day)
         toolbar.addWidget(self.refresh_button)
         body.addLayout(toolbar)
 
@@ -167,6 +167,22 @@ class DailyGoalsPage(QWidget):
         self._day_timer = QTimer(self)
         self._day_timer.setInterval(30_000)
         self._day_timer.timeout.connect(self._follow_today)
+
+    @Slot()
+    def _previous_day(self) -> None:
+        self.day_picker.setDate(self.day_picker.date().addDays(-1))
+
+    @Slot()
+    def _next_day(self) -> None:
+        self.day_picker.setDate(self.day_picker.date().addDays(1))
+
+    @Slot()
+    def _show_today(self) -> None:
+        self.day_picker.setDate(QDate.currentDate())
+
+    @Slot()
+    def _refresh_current_day(self) -> None:
+        self.refresh_requested.emit(self.selected_day())
 
     def selected_day(self) -> str:
         return self.day_picker.date().toString("yyyy-MM-dd")

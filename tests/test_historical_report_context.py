@@ -1,65 +1,27 @@
-from __future__ import annotations
+from pathlib import Path
 
-from daylens import exporter
-
-
-def test_historical_daily_suggestions_end_trend_at_report_date(monkeypatch):
-    requested_dates = []
-    monkeypatch.setattr(
-        exporter.database,
-        "query_date_range_stats",
-        lambda _db_path, dates: requested_dates.append(dates)
-        or {
-            "daily": [
-                {"video_seconds": 5_500},
-                {"video_seconds": 5_500},
-                {"video_seconds": 5_500},
-            ]
-        },
-    )
-    stats = {
-        "totals": {
-            "effective_seconds": 10_800,
-            "idle_seconds": 0,
-        },
-        "by_category": [
-            {
-                "category_key": "video",
-                "effective_seconds": 5_500,
-            }
-        ],
-    }
-
-    suggestions, _work, _video = exporter._generate_suggestions(
-        "usage.db",
-        "2026-07-12",
-        stats,
-    )
-
-    assert requested_dates == [
-        ["2026-07-10", "2026-07-11", "2026-07-12"]
-    ]
-    assert "娱乐休闲时间连续3天超过90分钟，建议减少视频时间" in suggestions
+from daylens import database, exporter
 
 
-def test_daily_suggestions_use_shared_aggregate_category_keys(monkeypatch):
-    monkeypatch.setattr(
-        exporter.database,
-        "query_date_range_stats",
-        lambda _db_path, _dates: {"daily": []},
-    )
-    stats = {
-        "totals": {"effective_seconds": 10_800, "idle_seconds": 0},
-        "by_category": [
-            {"category_key": "work", "effective_seconds": 7_200},
-            {"category_key": "entertainment", "effective_seconds": 3_600},
-        ],
-    }
+def test_historical_daily_export_uses_requested_day_only(tmp_path):
+    db = str(tmp_path / "usage.db")
+    conn = database.init_db(db)
+    conn.executemany("""
+        INSERT INTO activity_sessions (
+            session_id, date, start_time, end_time, category_key, process_name,
+            duration_seconds, effective_seconds, engaged_seconds, passive_seconds, idle_seconds,
+            metric_version, classification_version
+        ) VALUES (?, ?, ?, ?, 'coding', ?, 60, 60, 60, 0, 0, 'attention-v1', 'rules-test')
+    """, [
+        ("older", "2026-07-12", "2026-07-12 10:00:00", "2026-07-12 10:01:00", "historical.exe"),
+        ("newer", "2026-07-13", "2026-07-13 10:00:00", "2026-07-13 10:01:00", "later.exe"),
+    ])
+    conn.commit()
+    conn.close()
 
-    suggestions, work_seconds, entertainment_seconds = exporter._generate_suggestions(
-        "usage.db", "2026-10-27", stats,
-    )
-
-    assert work_seconds == 7_200
-    assert entertainment_seconds == 3_600
-    assert not any("工作学习占比较低" in item for item in suggestions)
+    output = Path(exporter.export_markdown(db, "2026-07-12", tmp_path / "reports"))
+    content = output.read_text(encoding="utf-8")
+    assert "historical.exe" in content
+    assert "later.exe" not in content
+    assert "## 目标与成果" in content
+    assert "效率评分" not in content

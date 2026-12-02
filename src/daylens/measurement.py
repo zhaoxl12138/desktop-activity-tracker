@@ -41,6 +41,29 @@ class SampleIntervalObservation:
         return self.elapsed_seconds / self.expected_seconds
 
 
+class FixedSamplingCadence:
+    """Schedule samples on monotonic deadlines without burst catch-up."""
+
+    def __init__(self, monotonic_clock):
+        self._clock = monotonic_clock
+        self.reset()
+
+    def reset(self) -> None:
+        self._deadline = self._clock()
+
+    def next_sleep_seconds(self, interval_seconds: float) -> float:
+        interval = max(0.001, float(interval_seconds))
+        self._deadline += interval
+        now = self._clock()
+        remaining = self._deadline - now
+        if remaining <= -interval:
+            self._deadline = now
+        return max(0.0, remaining)
+
+    def next_sleep_ms(self, interval_seconds: float) -> int:
+        return round(self.next_sleep_seconds(interval_seconds) * 1000)
+
+
 def observe_sample_interval(
     *,
     previous_monotonic: float | None,

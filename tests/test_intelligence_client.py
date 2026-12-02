@@ -3,7 +3,7 @@ import json
 import pytest
 
 from daylens.services.intelligence_budget import IntelligenceBudget
-from daylens.services.intelligence_client import DeepSeekProvider, IntelligenceError
+from daylens.services.intelligence_client import DeepSeekProvider, IntelligenceError, RequestDeferred
 from daylens.services.intelligence_budget import BudgetUnavailable
 
 
@@ -89,3 +89,26 @@ def test_truncated_response_cannot_be_accepted(tmp_path):
                               transport=lambda *_: response([ITEM], 'length'))
     with pytest.raises(IntelligenceError):
         client.classify(CONTEXT)
+
+
+def test_privacy_change_after_budget_reservation_blocks_transport(tmp_path, monkeypatch):
+    budget = IntelligenceBudget(tmp_path / 'budget.json')
+    original_reserve = budget.reserve
+    privacy_changed = False
+
+    def reserve(*args, **kwargs):
+        nonlocal privacy_changed
+        reserved = original_reserve(*args, **kwargs)
+        privacy_changed = True
+        return reserved
+
+    def privacy_filter(_kind, payload):
+        if privacy_changed:
+            raise RequestDeferred('隐私设置已变化')
+        return payload
+
+    monkeypatch.setattr(budget, 'reserve', reserve)
+    provider = DeepSeekProvider(budget, lambda: 'test', transport=lambda *_: pytest.fail('must not send'))
+    with pytest.raises(RequestDeferred, match='隐私设置已变化'):
+        provider.classify(CONTEXT, privacy_filter=privacy_filter)
+    assert budget.snapshot()['today_requests'] == 0

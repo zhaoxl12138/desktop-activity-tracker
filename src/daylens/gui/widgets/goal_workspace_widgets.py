@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton,
     QToolButton, QVBoxLayout,
@@ -91,8 +91,8 @@ class GoalTile(QFrame):
             f"color: {ui_style.COLORS['text']}; border: 1px solid {ui_style.COLORS['border']}; }}"
             f"QMenu::item:selected {{ background: {ui_style.COLORS['primary']}; }}"
         )
-        menu.addAction("编辑目标", lambda: self.edit_requested.emit(self.goal_id))
-        menu.addAction("删除目标", lambda: self.delete_requested.emit(self.goal_id))
+        menu.addAction("编辑目标", self._request_edit)
+        menu.addAction("删除目标", self._request_delete)
         self.menu_button.setMenu(menu)
         self.menu_button.setPopupMode(QToolButton.InstantPopup)
         header.addWidget(self.menu_button)
@@ -119,9 +119,21 @@ class GoalTile(QFrame):
         layout.addWidget(self.evidence)
         self.confirm_button = QPushButton()
         self.confirm_button.setStyleSheet(ui_style.get_button_secondary_style())
-        self.confirm_button.clicked.connect(lambda: self.confirm_requested.emit(self.goal_id))
+        self.confirm_button.clicked.connect(self._request_confirmation)
         layout.addWidget(self.confirm_button, 0, Qt.AlignLeft)
         self.set_goal(goal)
+
+    @Slot()
+    def _request_edit(self) -> None:
+        self.edit_requested.emit(self.goal_id)
+
+    @Slot()
+    def _request_delete(self) -> None:
+        self.delete_requested.emit(self.goal_id)
+
+    @Slot()
+    def _request_confirmation(self) -> None:
+        self.confirm_requested.emit(self.goal_id)
 
     def set_goal(self, goal: dict) -> None:
         """Refresh visible evidence without replacing the focused card widget."""

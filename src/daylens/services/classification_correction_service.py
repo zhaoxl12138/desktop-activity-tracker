@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from ..category_registry import category_definition
 from ..classifier import _DEFAULT_BROWSER_PROCESSES
 from ..session_tracker import normalize_window_title
 from .intelligence_state import atomic_json, save_override
+from .classification_state_service import state_transaction
 from .rule_learning_policy import choose_learning_scope
 from .classification_semantics import CURRENT_CLASSIFICATION_POLICY
 
@@ -152,33 +154,6 @@ def move_process_rule(
     return changed, before
 
 
-def _restore_database(
-    db_path: str,
-    session_snapshot: dict[int, tuple[object, ...]],
-    rule_snapshot: dict[str, dict | None],
-) -> None:
-    with sqlite3.connect(db_path, timeout=5) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        for identity, values in session_snapshot.items():
-            conn.execute(
-                """
-                UPDATE activity_sessions
-                SET category_key = ?, category_name = ?, active_rule = ?,
-                    classification_version = ?,
-                    classification_policy_version = ?,
-                    classification_source = ?
-                WHERE id = ?
-                """,
-                (*values, identity),
-            )
-        for key, row in rule_snapshot.items():
-            if row is None:
-                conn.execute("DELETE FROM custom_rules WHERE category_key = ?", (key,))
-            else:
-                _upsert_rule(conn, row)
-        conn.commit()
-
-
 def apply_classification_correction(
     *,
     db_path: str,
@@ -205,14 +180,14 @@ def apply_classification_correction(
     selected_day = day.isoformat() if isinstance(day, date) else str(day or date.today().isoformat())
     shared_browser = process.casefold() in _DEFAULT_BROWSER_PROCESSES
     changed_rows: list[sqlite3.Row] = []
-    session_snapshot: dict[int, tuple[object, ...]] = {}
-    rule_snapshot: dict[str, dict | None] = {}
     rule_changed = False
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     audit_path = Path(db_path).resolve().parent / "logs" / f"classification-correction-{stamp}.json"
-    audit_written = False
-
-    with sqlite3.connect(db_path, timeout=5) as conn:
+    with (
+        closing(sqlite3.connect(db_path, timeout=5)) as conn,
+        conn,
+        state_transaction(intelligence_dir, sqlite_commit=(db_path, conn)),
+    ):
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
         try:
@@ -235,15 +210,6 @@ def apply_classification_correction(
                     or str(row["classification_version"] or "") != "manual-correction-v1"
                 )
             ]
-            session_snapshot = {
-                int(row["id"]): (
-                    row["category_key"], row["category_name"],
-                    row["active_rule"], row["classification_version"],
-                    row["classification_policy_version"],
-                    row["classification_source"],
-                )
-                for row in changed_rows
-            }
             if changed_rows:
                 placeholders = ",".join("?" for _ in changed_rows)
                 conn.execute(
@@ -266,7 +232,7 @@ def apply_classification_correction(
                 requested_scope=scope,
             )
             if learning_scope == "process":
-                rule_changed, rule_snapshot = move_process_rule(
+                rule_changed, _ = move_process_rule(
                     conn, process, definition.id, definition.name,
                     definition.timing_policy,
                 )
@@ -281,8 +247,11 @@ def apply_classification_correction(
             after_matches = [row for row in refreshed if _row_title_key(row) == _title_key(wanted_title)]
             if before_totals != _time_totals(after_matches):
                 raise RuntimeError("分类纠错改变了记录时长")
-            # Audit persistence is a prerequisite, not a fallible follow-up to
-            # committed history. Match the AI-backfill transaction boundary.
+            save_override(
+                intelligence_dir, process, raw_title, definition.id,
+                scope=scope, categories=categories,
+            )
+            # Both stores stay uncommitted until the audit record is written.
             atomic_json(audit_path, {
                 "operation": "manual_classification_correction",
                 "timestamp": stamp,
@@ -297,25 +266,9 @@ def apply_classification_correction(
                 "time_totals": before_totals,
                 "time_conserved": True,
             })
-            audit_written = True
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            if audit_written:
-                audit_path.unlink(missing_ok=True)
-            raise
-
-    try:
-        save_override(
-            intelligence_dir, process, raw_title, definition.id,
-            scope=scope, categories=categories,
-        )
-    except Exception:
-        try:
-            _restore_database(db_path, session_snapshot, rule_snapshot)
-        finally:
+        except BaseException:
             audit_path.unlink(missing_ok=True)
-        raise
+            raise
     return CorrectionResult(
         updated_sessions=len(changed_rows),
         rule_changed=rule_changed,

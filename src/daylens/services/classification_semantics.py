@@ -5,10 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from ..classifier import CLASSIFICATION_POLICY_VERSION
-
-
-CURRENT_CLASSIFICATION_POLICY = CLASSIFICATION_POLICY_VERSION
+CURRENT_CLASSIFICATION_POLICY = 'ai-title-evidence-v3-registry'
 _RULE_FINGERPRINT = re.compile(r"^rules-[a-z0-9]+$")
 
 

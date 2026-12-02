@@ -77,10 +77,17 @@ def insert_session(conn, session, maybe_checkpoint=lambda conn: None) -> int:
 
 def update_session(conn, session, maybe_checkpoint=lambda conn: None) -> None:
     from ..services.classification_semantics import resolve_classification_semantics
+
     semantics = resolve_classification_semantics(session.classification_version)
-    sql = """
+    protected_provenance = (
+        "(classification_source IN ('manual', 'ai') "
+        "OR classification_version LIKE 'manual-%' OR classification_version LIKE 'ai-%')"
+    )
+    sql = f"""
     UPDATE activity_sessions SET
         end_time = ?,
+        window_title = ?,
+        normalized_title = ?,
         duration_seconds = ?,
         effective_seconds = ?,
         idle_seconds = ?,
@@ -88,15 +95,17 @@ def update_session(conn, session, maybe_checkpoint=lambda conn: None) -> None:
         engaged_seconds = ?,
         passive_seconds = ?,
         metric_version = ?,
-        classification_version = ?,
-        classification_policy_version = ?,
-        classification_source = ?
+        classification_version = CASE WHEN {protected_provenance} THEN classification_version ELSE ? END,
+        classification_policy_version = CASE WHEN {protected_provenance} THEN classification_policy_version ELSE ? END,
+        classification_source = CASE WHEN {protected_provenance} THEN classification_source ELSE ? END
     WHERE session_id = ?
     """
     conn.execute(
         sql,
         (
             session.end_time.strftime("%Y-%m-%d %H:%M:%S"),
+            session.window_title,
+            session.normalized_title,
             session.duration_seconds,
             session.effective_seconds,
             session.idle_seconds,

@@ -51,6 +51,34 @@ def test_history_revision_ignores_rows_outside_the_requested_dates(tmp_path):
     assert database.query_completed_history_revision(db, "2026-10-28", "2026-10-28") == before
 
 
+def test_history_revision_tracks_both_dates_for_moves_and_replacements(tmp_path):
+    db = _history_database(tmp_path)
+    earlier, later = "2026-10-28", "2026-10-29"
+
+    def revision():
+        return [database.query_completed_history_revision(db, day, day) for day in (earlier, later)]
+
+    before = revision()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE activity_sessions SET date = ?", (later,))
+    after_move = revision()
+    assert all(old != new for old, new in zip(before, after_move))
+
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO activity_sessions (id, session_id, start_time, end_time, date) "
+            "SELECT id, session_id, start_time, end_time, ? FROM activity_sessions WHERE session_id = 's'",
+            (earlier,),
+        )
+    after_replace = revision()
+    assert all(old != new for old, new in zip(after_move, after_replace))
+
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM activity_sessions")
+        conn.rollback()
+    assert revision() == after_replace
+
+
 def test_dashboard_refresh_sees_repeated_category_correction(tmp_path, monkeypatch):
     from daylens.services import dashboard_service
 
@@ -69,6 +97,36 @@ def test_dashboard_refresh_sees_repeated_category_correction(tmp_path, monkeypat
     second = dashboard_service.load_today_snapshot(db, lambda process, _: process)
     assert first["entertainment_history"]["week"]["summary"]["total_seconds"] == 600
     assert second["entertainment_history"]["week"]["summary"]["total_seconds"] == 0
+
+
+def test_dashboard_refresh_only_sanitizes_changed_partitions(tmp_path, monkeypatch):
+    from daylens.services import dashboard_service
+
+    class Today(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 29, 12)
+
+    monkeypatch.setattr(dashboard_service, "datetime", Today)
+    db = _history_database(tmp_path)
+    observed = []
+    original = dashboard_service._sanitize_sessions
+
+    def sanitize(rows):
+        observed.extend(row["date"] for row in rows)
+        return original(rows)
+
+    monkeypatch.setattr(dashboard_service, "_sanitize_sessions", sanitize)
+    dashboard_service.load_today_snapshot(db, lambda name, _: name)
+    assert observed == ["2026-10-28"]
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO activity_sessions (session_id, start_time, end_time, date) "
+            "VALUES ('today', '2026-10-29 09:00:00', '2026-10-29 09:00:01', '2026-10-29')"
+        )
+    observed.clear()
+    dashboard_service.load_today_snapshot(db, lambda name, _: name)
+    assert observed == ["2026-10-29"]
 
 
 def test_dashboard_does_not_cache_new_content_under_old_revision(tmp_path, monkeypatch):

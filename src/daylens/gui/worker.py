@@ -22,7 +22,7 @@ from ..services.ai_classification_backfill_service import (
     apply_ai_classification_backfill,
     result_payload as ai_backfill_payload,
 )
-from ..measurement import observe_sample_interval
+from ..measurement import FixedSamplingCadence, observe_sample_interval
 from ..session_tracker import SessionTracker
 
 
@@ -68,27 +68,6 @@ class _PersistenceQueueFull(RuntimeError):
     pass
 
 
-class _FixedSamplingCadence:
-    """Keep sampling on a monotonic deadline without burst catch-up."""
-
-    def __init__(self, monotonic_clock):
-        self._clock = monotonic_clock
-        self._deadline = self._clock()
-
-    def reset(self) -> None:
-        self._deadline = self._clock()
-
-    def next_sleep_ms(self, interval_seconds: float) -> int:
-        interval = max(0.001, float(interval_seconds))
-        self._deadline += interval
-        now = self._clock()
-        remaining = self._deadline - now
-        if -remaining >= interval:
-            self._deadline = now
-            return 0
-        return max(0, int(round(remaining * 1000)))
-
-
 class RecordingWorker(QThread):
     _PERSISTENCE_BUSY_TIMEOUT_MS = 5_000
     _SHUTDOWN_WAIT_MARGIN_MS = 1_000
@@ -121,6 +100,7 @@ class RecordingWorker(QThread):
         self._running.set()
         self._paused = threading.Event()
         self.recording_preference = recording_preference
+        self.pause_save_pending = False
         if recording_preference is not None and recording_preference.is_paused():
             self._paused.set()
         self._pause_requested = threading.Event()
@@ -137,7 +117,7 @@ class RecordingWorker(QThread):
         self._recoverable_fatal = False
         self._health_lock = threading.Lock()
         self._monotonic_clock = monotonic_clock or time.monotonic
-        self._sampling_cadence = _FixedSamplingCadence(self._monotonic_clock)
+        self._sampling_cadence = FixedSamplingCadence(self._monotonic_clock)
         self._sample_health_started_at = self._monotonic_clock()
         self._last_sample_monotonic = None
         self._last_successful_sample_monotonic = None
@@ -358,6 +338,8 @@ class RecordingWorker(QThread):
                 on_session_rewrite=self._rewrite_or_queue,
                 on_ai_classification_applied=self._apply_ai_classification,
                 audio_detector=audio_detector,
+                monotonic_clock=self._monotonic_clock,
+                account_elapsed_time=True,
             )
             try:
                 from ..services.intelligence_scheduler import IntelligenceScheduler
@@ -382,10 +364,9 @@ class RecordingWorker(QThread):
                 self._retry_pending_once()
 
                 if self._pause_requested.is_set():
-                    if self._tracker.current_session is not None:
-                        self._tracker.finish_current("paused")
-                    self._pause_requested.clear()
-                if self._paused.is_set():
+                    if self._tracker.finish_current("paused"):
+                        self._pause_requested.clear()
+                if self._paused.is_set() or self._pause_requested.is_set():
                     self._sleep_check(1000)
                     self._sampling_cadence.reset()
                     self._last_sample_monotonic = None
@@ -488,15 +469,15 @@ class RecordingWorker(QThread):
         if self._tracker is not None and self._tracker.current_session is not None:
             tail = self._tracker.current_session
             if self._remaining_shutdown_ms() <= 0:
-                self._retained_tail = tail
+                self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
             else:
                 try:
                     if self._tracker.finish_current("shutdown"):
                         self._retained_tail = None
                     else:
-                        self._retained_tail = tail
+                        self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
                 except Exception as error:
-                    self._retained_tail = tail
+                    self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
                     self._report_error(error, "degraded")
 
         if self._store is not None:
@@ -933,7 +914,9 @@ class RecordingWorker(QThread):
         self._keyboard_activity.clear()
         self._set_health("paused" if self.health.status != "fatal" else "fatal")
         if self.recording_preference is not None:
+            self.pause_save_pending = True
             self.recording_preference.save(True)
+            self.pause_save_pending = False
 
     def reload_intelligence(self):
         self._commands.put(('reload_intelligence', None))
@@ -941,6 +924,7 @@ class RecordingWorker(QThread):
     def resume(self):
         if self.recording_preference is not None:
             self.recording_preference.save(False)
+            self.pause_save_pending = False
         self._sample_health_started_at = self._monotonic_clock()
         self._last_successful_sample_monotonic = None
         self._paused.clear()

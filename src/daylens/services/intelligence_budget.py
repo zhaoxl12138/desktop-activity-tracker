@@ -121,6 +121,14 @@ class IntelligenceBudget:
             self._save(data)
         return request_id
 
+    def cancel_before_send(self, request_id: str) -> None:
+        with self._locked():
+            data = self._load()
+            row = data['requests'].get(request_id)
+            if row is not None and row['state'] == 'reserved':
+                del data['requests'][request_id]
+                self._save(data)
+
     def settle(self, request_id: str, usage: dict | None):
         with self._locked():
             data = self._load()

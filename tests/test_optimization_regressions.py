@@ -9,7 +9,7 @@ from daylens.services import settings_service
 from daylens.services.intelligence_privacy import classification_payload, report_facts
 from daylens.services.intelligence_state import load_settings, save_settings
 from daylens.services.phone_usage import load_phone_usage, sync_phone_archive_status
-from daylens.services.report_finalization import close_recorded_periods, remember_draft
+from daylens.services.report_finalization import close_recorded_periods
 
 
 def _add_session(db_path, session_id, *, start='09:00:00', end='09:01:00'):
@@ -53,7 +53,6 @@ def test_final_report_retries_late_records_and_preserves_manual_edits(tmp_path):
 
     _add_session(db_path, 'initial')
     report = Path(export_markdown(db_path, '2025-11-10', reports / 'daily'))
-    remember_draft(reports, report)
     _add_session(db_path, 'late', start='23:59:00', end='23:59:59')
 
     def finish():
@@ -66,6 +65,26 @@ def test_final_report_retries_late_records_and_preserves_manual_edits(tmp_path):
     new = Path(finish()['generated_paths'][0])
     assert 'finals-to-review' in new.parts
     assert report.read_text(encoding='utf-8') == original
+
+
+def test_manual_report_regeneration_uses_candidate_for_edited_native_report(tmp_path):
+    from daylens.exporter import export_markdown
+    from daylens.services.report_finalization import report_status_entries, sync_managed_report
+
+    db_path = str(tmp_path / 'usage.db')
+    _add_session(db_path, 'initial')
+    reports = tmp_path / 'reports'
+    output = reports / 'daily'
+    report = Path(export_markdown(db_path, '2025-11-10', output))
+    previous = report.read_text(encoding='utf-8') + '\nmanual note\n'
+    report.write_text(previous, encoding='utf-8')
+
+    candidate = Path(export_markdown(db_path, '2025-11-10', output))
+
+    assert candidate == reports / 'finals-to-review' / 'daily' / report.name
+    assert report.read_text(encoding='utf-8') == previous
+    assert report_status_entries(reports)[report.name]['review'] is True
+    assert sync_managed_report(candidate, tmp_path / 'vault', reports) is None
 
 
 def test_failed_report_sync_retries_without_overwriting_manual_archive(tmp_path):

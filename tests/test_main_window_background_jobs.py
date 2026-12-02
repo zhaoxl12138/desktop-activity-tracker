@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import datetime
 from types import SimpleNamespace
 
+from daylens.services.phone_usage import PhoneArchiveMirror
+
 
 class _FakeQueue:
     def __init__(self):
@@ -21,6 +23,7 @@ def _window():
         _live_obsidian_path=lambda: "D:/Notes",
         _last_report_gen=0,
         _phone_retry_at=0,
+        _phone_mirror=PhoneArchiveMirror(),
     )
 
 

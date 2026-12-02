@@ -134,8 +134,7 @@ class PhoneDateIndex:
         entries = {}
         for day, path in _dated_archive_files(archive, today):
             try:
-                info = path.stat()
-                identity = (info.st_mtime_ns, info.st_size, info.st_ino)
+                identity = _file_signature(path)
                 previous = self._entries.get(path)
                 if previous is not None and previous[0] == identity:
                     valid = previous[1]
@@ -152,18 +151,53 @@ class PhoneDateIndex:
         return sorted((day for _, valid, day in entries.values() if valid), reverse=True)
 
 
-def sync_phone_archive(source: Path, archive: Path, through: date) -> int:
+def _file_signature(path: Path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+class PhoneArchiveMirror:
+    """Verify changed files on recurring jobs and reread history once per day."""
+
+    def __init__(self) -> None:
+        self._verified = {}
+        self._last_full_check = None
+
+    def sync(self, source: Path | None, archive: Path, today: date, *, force: bool = False) -> PhoneArchiveSync:
+        if force or self._last_full_check != today:
+            self._verified.clear()
+        result = sync_phone_archive_status(source, archive, today, unchanged=self._verified)
+        if source is not None and source.is_dir():
+            self._last_full_check = today
+        return result
+
+
+def sync_phone_archive(source: Path, archive: Path, through: date, *, unchanged=None) -> int:
     """Copy new and updated exports without removing existing local dates."""
     copied = 0
+    verified = {}
     for day, path in _dated_archive_files(source, through):
         destination = _archive_path(archive, day)
         try:
+            key = (path, destination)
+            source_signature = target_signature = None
+            if unchanged is not None:
+                source_signature = _file_signature(path)
+                try:
+                    target_signature = _file_signature(destination)
+                except FileNotFoundError:
+                    pass
+                if target_signature is not None and unchanged.get(key) == (source_signature, target_signature):
+                    verified[key] = (source_signature, target_signature)
+                    continue
             incoming = path.read_bytes()
             try:
                 existing = destination.read_bytes()
             except FileNotFoundError:
                 existing = b""
             if incoming == existing:
+                if target_signature is not None:
+                    verified[key] = (source_signature, target_signature)
                 continue
             incoming_text = incoming.decode("utf-8-sig")
             received_at, _ = _parse_day(incoming_text)
@@ -175,6 +209,8 @@ def sync_phone_archive(source: Path, archive: Path, through: date) -> int:
                     pass
                 else:
                     if _snapshot_priority(local_text, local_at, day) > _snapshot_priority(incoming_text, received_at, day):
+                        if target_signature is not None:
+                            verified[key] = (source_signature, target_signature)
                         continue
 
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -186,21 +222,26 @@ def sync_phone_archive(source: Path, archive: Path, through: date) -> int:
                     temporary.flush()
                     os.fsync(temporary.fileno())
                 temp_path.replace(destination)
+                copied += 1
             finally:
                 temp_path.unlink(missing_ok=True)
+            if unchanged is not None:
+                verified[key] = (source_signature, _file_signature(destination))
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
             _LOG.warning("Could not copy the phone export for %s", day, exc_info=True)
             continue
-        copied += 1
+    if unchanged is not None:
+        unchanged.clear()
+        unchanged.update(verified)
     return copied
 
 
-def sync_phone_archive_status(source: Path | None, archive: Path, today: date) -> PhoneArchiveSync:
+def sync_phone_archive_status(source: Path | None, archive: Path, today: date, *, unchanged=None) -> PhoneArchiveSync:
     if source is None or not source.is_dir():
         return PhoneArchiveSync(0, False, None, None, "Daylog 归档暂不可用")
-    count = sync_phone_archive(source, archive, today)
+    count = sync_phone_archive(source, archive, today, unchanged=unchanged)
     yesterday = today - timedelta(days=1)
     received_at = None
     try:

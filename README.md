@@ -43,19 +43,24 @@ DayLens 是一个本地 Windows 桌面应用，用来记录前台窗口使用情
 ### 源码启动
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -e .
 python -m daylens.main
 ```
+
+CLI 的 `start` 子命令显式启动独立记录。GUI 的暂停偏好适用于 GUI 启动。
 
 ### 构建发布版
 
 ```bash
+python -m pip install --only-binary=:all: --require-hashes -r requirements-release-win312.txt
 python tools/build_release.py
 ```
 
 仅构建并验证隔离发布包、不退出或替换当前程序时，使用 `python tools/build_release.py --stage-only`。
 
-构建完成后，以 `release/` 作为唯一发布目录。
+发布环境使用 Windows x64 和 Python 3.12，锁文件验证 PyPI wheel 的 SHA-256。候选包的 `bom.cdx.json` 记录打包分析识别的组件，`release-inventory.json` 记录构建输入及文件 SHA-256，`licenses/` 收集依赖发行包附带的许可文本。项目中的应用图标随包分发。另行下载或提取的应用图标由本机资源和回退图标处理。
+
+构建完成后，以 `release/` 作为发布目录。若更新提示自动回滚中断，先安全退出候选版本，再执行提示中的 `python tools/build_release.py --recover <旧目录名>`。
 
 ### 备份与换机
 

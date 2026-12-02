@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from ...services import reports_service
 from ...services.report_archive import obsidian_report_destination
-from ...services.report_finalization import approve_report_candidate, remember_draft, sync_managed_report
+from ...services.report_finalization import approve_report_candidate, sync_managed_report
 from .. import style as ui_style
 
 
@@ -308,6 +308,12 @@ class ReportsPage(QWidget):
         button.clicked.connect(callback)
         return button
 
+    @Slot()
+    def _on_table_selection_changed(self) -> None:
+        table = self.sender()
+        if isinstance(table, QTableWidget):
+            self._select_from_table(table)
+
     def _make_table(self) -> QTableWidget:
         table = QTableWidget()
         table.setColumnCount(5)
@@ -335,7 +341,7 @@ class ReportsPage(QWidget):
             }}
             """
         )
-        table.itemSelectionChanged.connect(lambda current=table: self._select_from_table(current))
+        table.itemSelectionChanged.connect(self._on_table_selection_changed)
         table.itemDoubleClicked.connect(self._open_selected)
         return table
 
@@ -545,18 +551,23 @@ class ReportsPage(QWidget):
         self.freshness_label.clear()
         self.freshness_label.hide()
         self.btn_open.setToolTip("")
+        self.btn_open_final.setToolTip("")
 
     def _request_freshness(self):
         self._clear_freshness()
         if self.selected_report:
-            self.btn_open.setToolTip("正在本地核验汇总依据，不调用 AI")
-            self.freshness_controller.request(self.selected_report["file_path"])
+            candidate = self.selected_report.get("candidate_path")
+            button = self.btn_open_final if candidate else self.btn_open
+            button.setToolTip("正在本地核验报告依据")
+            self.freshness_controller.request(candidate or self.selected_report["file_path"])
 
     def _apply_freshness(self, state):
-        path = self._selected_path()
+        candidate = (self.selected_report or {}).get("candidate_path")
+        path = candidate or self._selected_path()
         if not path or os.path.normcase(path) != os.path.normcase(state["path"]):
             return
-        self.btn_open.setToolTip(state["message"])
+        button = self.btn_open_final if candidate else self.btn_open
+        button.setToolTip(state["message"])
         self.freshness_label.setText(state["label"])
         self.freshness_label.setToolTip(state["message"])
         self.freshness_label.setVisible(bool(state["label"]))
@@ -672,7 +683,7 @@ class ReportsPage(QWidget):
             return
         original, destination = report["file_path"], self.obsidian_path
         if self.background_tasks.submit(self._approve_job_key, lambda: approve_report_candidate(
-            original, candidate, self.reports_dir, destination, identity,
+            original, candidate, self.reports_dir, destination, identity, db_path=self.db_path,
         )):
             self._sync_in_progress = True
             self._set_action_enabled(True)
@@ -709,7 +720,6 @@ class ReportsPage(QWidget):
         db_path, reports_dir, obsidian = self.db_path, self.reports_dir, self.obsidian_path
         def generate():
             path = generator(db_path,reports_dir)
-            remember_draft(reports_dir, path)
             try:
                 sync_managed_report(path, obsidian, reports_dir)
             except Exception as exc:

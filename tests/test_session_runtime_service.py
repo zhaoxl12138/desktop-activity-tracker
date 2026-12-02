@@ -136,6 +136,43 @@ def test_persist_session_round_trips_trusted_metrics_on_insert_and_update(tmp_pa
     assert updated == (11, 8, 4, "attention-v2", "rules-b")
 
 
+@pytest.mark.parametrize(("version", "source"), [
+    ("manual-correction-v1", "manual"),
+    ("ai-high-backfill-v1", "ai"),
+    ("manual-correction-v1", None),  # rows created before the source column
+])
+@pytest.mark.parametrize("replay", [False, True])
+def test_rewrite_updates_title_and_counters_but_keeps_explicit_correction(tmp_path, version, source, replay):
+    from daylens.services.session_recovery_service import SessionRecoverySpool
+
+    store = SessionRuntimeStore(str(tmp_path / "usage.db"))
+    session = _session("corrected")
+    session.classification_version = "rules-a"
+    try:
+        store.persist_session(session)
+        store._conn.execute(
+            "UPDATE activity_sessions SET category_key = 'creative', "
+            "classification_version = ?, classification_source = ?",
+            (version, source),
+        )
+        store._conn.commit()
+        session.window_title = session.normalized_title = "renamed.py"
+        session.duration_seconds = 5
+        if replay:
+            spool = SessionRecoverySpool(tmp_path / "usage.db")
+            spool.store_sessions([session])
+            assert spool.replay(store) == 1
+        else:
+            store.rewrite_session(session)
+        row = store._conn.execute(
+            "SELECT window_title, normalized_title, duration_seconds, category_key, "
+            "classification_version, classification_source FROM activity_sessions"
+        ).fetchone()
+        assert row == ("renamed.py", "renamed.py", 5, "creative", version, source)
+    finally:
+        store.close()
+
+
 def test_persist_session_recovers_when_cached_row_was_removed(tmp_path):
     store = SessionRuntimeStore(str(tmp_path / "usage.db"))
     session = _session("removed")

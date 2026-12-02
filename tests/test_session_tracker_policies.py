@@ -512,7 +512,8 @@ def test_same_process_with_new_pid_refreshes_audio_detection_target():
     assert snapshot["audio_playing"] is True
 
 
-def test_finished_short_session_is_handed_to_persistence_callback():
+@pytest.mark.parametrize(("minimum", "expected"), [(1, 1), (2, 0)])
+def test_finished_short_session_respects_persistence_threshold(minimum, expected):
     ended = []
     tracker = SessionTracker(
         config={
@@ -520,7 +521,7 @@ def test_finished_short_session_is_handed_to_persistence_callback():
                 "sample_interval_seconds": 1,
                 "flush_interval_seconds": 5,
                 "idle_threshold_seconds": 60,
-                "min_session_seconds": 2,
+                "min_session_seconds": minimum,
             }
         },
         classifier=MappingClassifier(),
@@ -538,9 +539,84 @@ def test_finished_short_session_is_handed_to_persistence_callback():
 
     tracker.finish_current("shutdown")
 
+    assert len(ended) == expected
+    if expected:
+        assert ended[0].duration_seconds == 1
+        assert ended[0].switch_reason == "shutdown"
+
+
+def test_session_threshold_preserves_prior_flush_and_filters_recovery_tails():
+    clock = ManualClock()
+    flushed, ended = [], []
+    tracker = SessionTracker(
+        config={"tracker": {"min_session_seconds": 2, "flush_interval_seconds": 1}},
+        classifier=MappingClassifier(), on_flush=flushed.append,
+        on_session_end=ended.append, monotonic_clock=clock,
+    )
+    window = {"process_name": "Code.exe", "window_title": "main.py", "pid": 1}
+
+    clock.now = 1
+    tracker.tick(0, window)
+    assert not flushed
+    assert tracker.recovery_tail is None
+
+    clock.now = 2
+    tracker.tick(0, window)
+    assert len(flushed) == 1
+    recovery = tracker.recovery_tail
+    assert recovery.duration_seconds == 2
+    assert recovery is not tracker.current_session
+
+    tracker.min_session = 10
+    clock.now = 3
+    tracker.tick(0, window)
+    assert len(flushed) == 2
+    assert tracker.finish_current("shutdown")
     assert len(ended) == 1
-    assert ended[0].duration_seconds == 1
-    assert ended[0].switch_reason == "shutdown"
+    assert ended[0].duration_seconds == 3
+
+
+@pytest.mark.parametrize("boundary", ["sample", "shutdown", "classification_change"])
+def test_clock_rollback_closes_at_last_observation(monkeypatch, boundary):
+    from daylens import session_tracker
+
+    wall = [datetime(2026, 12, 1, 0, 10)]
+    elapsed = ManualClock()
+
+    class WallClock:
+        @staticmethod
+        def now():
+            return wall[0]
+
+    monkeypatch.setattr(session_tracker, "datetime", WallClock)
+    ended = []
+    tracker = SessionTracker(
+        config={"tracker": {"min_session_seconds": 1}},
+        classifier=VersionedMappingClassifier(), on_session_end=ended.append,
+        monotonic_clock=elapsed, account_elapsed_time=True,
+    )
+    window = {"process_name": "Code.exe", "window_title": "main.py", "pid": 1}
+    tracker.tick(0, window)
+    wall[0] += timedelta(seconds=1)
+    elapsed.now += 1
+    tracker.tick(0, window)
+    last_observed = wall[0]
+    wall[0] -= timedelta(hours=1)
+    elapsed.now += 1
+
+    if boundary == "sample":
+        tracker.tick(0, window)
+        assert tracker.current_session.date == "2026-11-30"
+        assert tracker.current_session.duration_seconds == 1
+        assert ended[0].switch_reason == "clock_rollback"
+    elif boundary == "shutdown":
+        assert tracker.finish_current("shutdown")
+    else:
+        assert tracker.replace_classifier(ConfigurableVersionClassifier("rules-new"))
+
+    assert ended[0].start_time <= ended[0].end_time == last_observed
+    assert ended[0].duration_seconds == 2
+    _assert_attention_conserved(ended[0])
 
 
 def test_new_session_uses_classifier_version_and_metric_default():
@@ -1877,6 +1953,7 @@ def test_pending_silent_video_streak_is_inherited_and_trimmed_after_retries():
                 "idle_threshold_seconds": 1,
                 "entertainment_idle_threshold_seconds": 3,
                 "cross_group_grace_seconds": 30,
+                "min_session_seconds": 0,
             }
         },
         classifier=MappingClassifier(),

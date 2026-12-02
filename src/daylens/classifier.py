@@ -8,7 +8,7 @@ import re
 import yaml
 
 
-CLASSIFICATION_POLICY_VERSION = "ai-title-evidence-v3-registry"
+from .services.classification_semantics import CURRENT_CLASSIFICATION_POLICY as CLASSIFICATION_POLICY_VERSION
 
 from . import get_app_root
 

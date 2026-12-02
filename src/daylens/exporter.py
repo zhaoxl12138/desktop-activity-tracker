@@ -4,21 +4,15 @@ import os
 import csv
 import io
 import logging
-import sqlite3
 import shutil
 import tempfile
 import unicodedata
-import json
-from datetime import date, datetime, timedelta
 from pathlib import Path
 from . import database
-from . import timeline
 from .services.trusted_metrics_service import assess_range
+from .services.report_archive import daily_report_path, month_dates, week_dates
+from .services.report_sections import atomic_write_report_text as _atomic_write_text
 from .utils import (
-    BROWSER_CATEGORY_KEYS,
-    ENTERTAINMENT_CATEGORY_KEYS,
-    TOOLS_CATEGORY_KEYS,
-    WORK_CATEGORY_KEYS,
     fmt_seconds,
     normalize_category_display_name,
 )
@@ -31,187 +25,6 @@ _TRUST_LEVEL_LABELS = {
     "low": "低",
 }
 _TRUST_ASSESSMENT_ERROR = "可信度计算异常"
-
-
-def _report_data_updated_at(db_path: str, dates: list[str]) -> str:
-    if not dates:
-        return "无有效数据"
-    try:
-        with database.read_conn(db_path) as conn:
-            row = conn.execute(
-                """
-                SELECT MAX(value) FROM (
-                    SELECT MAX(end_time) AS value FROM activity_sessions
-                    WHERE date BETWEEN ? AND ?
-                    UNION ALL
-                    SELECT MAX(timestamp) AS value FROM activity_logs
-                    WHERE date BETWEEN ? AND ?
-                )
-                """,
-                (dates[0], dates[-1], dates[0], dates[-1]),
-            ).fetchone()
-        return str(row[0]) if row and row[0] else "无有效数据"
-    except Exception:
-        return "读取失败"
-
-
-def _intelligence_report_status(db_path: str, kind: str, period_end: str) -> str:
-    try:
-        from .app_paths import AppPaths
-        from .services.intelligence_reviews import review_period
-
-        day = date.fromisoformat(period_end)
-        path = (
-            AppPaths.from_database(db_path).intelligence_dir
-            / "reviews"
-            / f"{kind}-{review_period(kind, day)}.json"
-        )
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        status = str(payload.get("status", ""))
-        captured = str(payload.get("captured_at", "") or "")
-        if status == "ready":
-            stored = str(payload.get("evidence_fingerprint", "") or "")
-            if stored:
-                from .services.report_evidence_service import evidence_fingerprint
-                if kind == "daily":
-                    dates = [period_end]
-                elif kind == "weekly":
-                    end = date.fromisoformat(period_end)
-                    start = end - timedelta(days=end.weekday())
-                    dates = [(start + timedelta(days=i)).isoformat() for i in range(7)]
-                else:
-                    end = date.fromisoformat(period_end)
-                    start = end.replace(day=1)
-                    dates = [(start + timedelta(days=i)).isoformat()
-                             for i in range((end - start).days + 1)]
-                try:
-                    current_fingerprint = evidence_fingerprint(
-                        db_path, kind, dates
-                    )
-                except (OSError, sqlite3.Error):
-                    current_fingerprint = None
-                if current_fingerprint and stored != current_fingerprint:
-                    return "基于旧数据生成，可手动重新分析"
-            return f"已生成于 {captured}" if captured else "已生成"
-        if status == "pending":
-            return f"处理中（请求于 {captured}）" if captured else "处理中"
-        if status == "failed":
-            return "未完成（不会重复扣费）"
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-    return "待生成"
-
-
-def _report_metadata_lines(
-    db_path: str,
-    kind: str,
-    dates: list[str],
-    *,
-    generated_at: datetime | None = None,
-) -> list[str]:
-    generated_at = generated_at or datetime.now()
-    if kind == "daily":
-        day = dates[0]
-        if date.fromisoformat(day) < generated_at.date():
-            range_text = f"{day}（按该日已记录数据）"
-        else:
-            range_text = f"{day}（截至读取 {generated_at:%H:%M}，仍在累计）"
-    else:
-        range_text = f"{dates[0]} ～ {dates[-1]}"
-    return [
-        f"> 统计范围：{range_text}",
-        f"> 数据更新：{_report_data_updated_at(db_path, dates)}",
-        f"> 原生报告生成：{generated_at:%Y-%m-%d %H:%M:%S}",
-        f"> 智能汇总：{_intelligence_report_status(db_path, kind, dates[-1])}",
-    ]
-
-
-def _atomic_write_text(filepath: str, content: str) -> None:
-    from .services.report_sections import REPORT_WRITE_LOCK, preserve_summary
-    if str(filepath).lower().endswith('.md'):
-        from .time_model import TIME_DEFINITION
-        if TIME_DEFINITION not in content:
-            content += '\n\n> 时间定义：' + TIME_DEFINITION + '\n'
-    with REPORT_WRITE_LOCK:
-        _replace_report_text(filepath, preserve_summary(filepath, content))
-
-
-def _replace_report_text(filepath: str, content: str | bytes) -> None:
-    """Write a report through a same-directory temp file and atomic replace."""
-    directory = os.path.dirname(os.path.abspath(filepath))
-    os.makedirs(directory, exist_ok=True)
-    filename = os.path.basename(filepath)
-    fd, temp_path = tempfile.mkstemp(
-        prefix=f".{filename}.",
-        suffix=".tmp",
-        dir=directory,
-    )
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content.encode("utf-8") if isinstance(content, str) else content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, filepath)
-    finally:
-        if os.path.exists(temp_path):
-            os.unlink(temp_path)
-
-
-def daily_report_path(output_dir: str, date_str: str) -> str:
-    """Nested path: reports/daily/YYYY/YYYY-MM/YYYY-MM-DD.md"""
-    year = date_str[:4]
-    month = date_str[:7]
-    return os.path.join(output_dir, year, month, f"{date_str}.md")
-
-
-def _top_titles_by_category(db_path, date_str, limit=3):
-    """Return {category_key: [title1, title2, title3]} of top window titles."""
-    return database.query_top_titles_by_category(db_path, date_str, limit)
-
-
-def _report_category_group(
-    category_key: str,
-    category_name: str = "",
-) -> tuple[str, str]:
-    key = str(category_key or "")
-    if key in WORK_CATEGORY_KEYS:
-        return "work", "工作学习"
-    if key in ENTERTAINMENT_CATEGORY_KEYS:
-        return "entertainment", "娱乐休闲"
-    if key == "social":
-        return "social", "社交通讯"
-    if key in BROWSER_CATEGORY_KEYS:
-        return "browser", "浏览器"
-    if key in TOOLS_CATEGORY_KEYS:
-        return "tools", "系统工具"
-    return key or "other", normalize_category_display_name(key, category_name or "其他")
-
-
-def _aggregate_report_categories(rows: list[dict]) -> list[dict]:
-    grouped: dict[str, dict] = {}
-    for row in rows:
-        group_key, label = _report_category_group(
-            row.get("category_key", ""),
-            row.get("category_name", ""),
-        )
-        group = grouped.setdefault(
-            group_key,
-            {
-                "category_key": group_key,
-                "category_name": label,
-                "effective_seconds": 0,
-                "source_keys": [],
-            },
-        )
-        group["effective_seconds"] += int(row.get("effective_seconds", 0) or 0)
-        source_key = str(row.get("category_key", "") or "")
-        if source_key and source_key not in group["source_keys"]:
-            group["source_keys"].append(source_key)
-    return sorted(
-        grouped.values(),
-        key=lambda row: int(row["effective_seconds"]),
-        reverse=True,
-    )
 
 
 def _safe_attention_counter(value) -> int:
@@ -274,63 +87,6 @@ def _write_csv_row(writer, values) -> None:
     writer.writerow([_sanitize_csv_cell(value) for value in values])
 
 
-def _calculate_efficiency_score(work_sec, video_sec, total_effective_sec):
-    """Return efficiency score 0-100, or None if insufficient data."""
-    if total_effective_sec < 1800:  # < 30 minutes
-        return None
-    ratio = work_sec / total_effective_sec if total_effective_sec > 0 else 0
-    score = round(ratio * 100)
-    # Entertainment penalty: every 30min beyond 90min costs 5 points, max 30
-    if video_sec > 5400:
-        penalty = min(30, (video_sec - 5400) // 1800 * 5)
-        score = max(0, score - penalty)
-    return min(100, score)
-
-
-def _generate_suggestions(db_path, today_date, stats):
-    """Return a list of suggestion strings based on today's stats and trends."""
-    suggestions = []
-    totals = stats["totals"]
-    effective_sec = totals.get("effective_seconds", 0) or 0
-    idle_sec = totals.get("idle_seconds", 0) or 0
-    total_sec = effective_sec + idle_sec
-
-    work_sec = sum(
-        c["effective_seconds"] for c in stats["by_category"]
-        if c["category_key"] in WORK_CATEGORY_KEYS
-    )
-    video_sec = sum(
-        c["effective_seconds"] for c in stats["by_category"]
-        if c["category_key"] in ENTERTAINMENT_CATEGORY_KEYS
-    )
-
-    # Rule 1: Today's entertainment > 90 min
-    if video_sec > 5400:
-        suggestions.append("今日娱乐休闲时间超过90分钟，建议控制")
-
-    # Rule 2: Entertainment > 90 min for 3 consecutive days
-    report_day = datetime.strptime(today_date, "%Y-%m-%d").date()
-    trend_dates = [
-        (report_day - timedelta(days=offset)).strftime("%Y-%m-%d")
-        for offset in (2, 1, 0)
-    ]
-    trend_stats = database.query_date_range_stats(db_path, trend_dates)
-    trend = trend_stats.get("daily", [])
-    if len(trend) >= 3 and all(
-        int(day.get("video_seconds", 0) or 0) > 5400
-        for day in trend
-    ):
-        suggestions.append("娱乐休闲时间连续3天超过90分钟，建议减少视频时间")
-
-    # Rule 3: Low study/work ratio with sufficient total time
-    if effective_sec > 0:
-        work_ratio = work_sec / effective_sec
-        if work_ratio < 0.3 and total_sec > 7200:
-            suggestions.append("今日工作学习占比较低（<30%），建议增加工作学习时间")
-
-    return suggestions, work_sec, video_sec
-
-
 def export_csv(db_path, date_str, output_dir):
     stats = database.query_date_stats(db_path, date_str)
     filepath = daily_report_path(output_dir, date_str).replace(".md", ".csv")
@@ -387,40 +143,36 @@ def export_csv(db_path, date_str, output_dir):
     return filepath
 
 
-def _export_v2(db_path, kind, dates, filepath, *, preserve_from=None):
+def _export_v2(db_path, kind, dates, filepath, *, preserve_from=None, output_dir=None, expected_native=None):
     from .services.report_v2_service import build_context
     from .services.report_v2_renderer import render_report
     model = build_context(db_path, kind, dates)
     if kind == 'daily':
         model['attention'] = _daily_attention_fields(model['stats']['totals'], dates[0])
     content = render_report(model)
-    from .services.report_sections import REPORT_WRITE_LOCK, preserve_summary
+    from .services.report_sections import REPORT_WRITE_LOCK, preserve_summary, report_digest
     from .services.report_freshness_service import annotate_summary_freshness
+    def write_report(target, native_digest):
+        report = preserve_summary(preserve_from or filepath, content)
+        report = annotate_summary_freshness(db_path, report)
+        if native_digest is not None and report_digest(target, native_only=True) != native_digest:
+            raise OSError("原稿已更新，请重新生成，已保留原文件")
+        _atomic_write_text(str(target), report)
+
+    if output_dir is not None and Path(output_dir).name == kind:
+        from .services.report_sections import publish_generated_report
+
+        return publish_generated_report(Path(output_dir).parent, kind, filepath, write_report)
     with REPORT_WRITE_LOCK:
         # Revalidate preserved evidence only on a requested native generation;
         # selection/opening never rewrites old reports or regenerates AI.
-        content = preserve_summary(preserve_from or filepath, content)
-        _atomic_write_text(filepath, annotate_summary_freshness(db_path, content))
+        write_report(filepath, expected_native)
     return filepath
 
 
 def export_markdown(db_path, date_str, output_dir):
     """Generate a local report-v2 daily Markdown document."""
-    return _export_v2(db_path, "daily", [date_str], daily_report_path(output_dir, date_str))
-
-
-def _extract_title_key(window_title):
-    """Extract the most meaningful keyword from a window title."""
-    if not window_title:
-        return "Unknown"
-    for suffix in [" - Google Chrome", " - Microsoft Edge", " - Visual Studio Code",
-                   " - Obsidian", " — Mozilla Firefox", " - YouTube"]:
-        if suffix in window_title:
-            return window_title.replace(suffix, "").strip()[:40]
-    for sep in [" - ", " — ", " | "]:
-        if sep in window_title:
-            return window_title.split(sep)[0].strip()[:40]
-    return window_title[:40]
+    return _export_v2(db_path, "daily", [date_str], daily_report_path(output_dir, date_str), output_dir=output_dir)
 
 
 def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False, expected_destination=None):
@@ -430,8 +182,10 @@ def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False, expected_d
     temporary = None
     try:
         from .services.report_archive import obsidian_publication_lock, obsidian_report_destination
-        from .services.report_sections import REPORT_WRITE_LOCK, report_file_identity
+        from .services.report_sections import REPORT_WRITE_LOCK, is_report_candidate, report_digest, report_file_identity
         source = Path(filepath)
+        if is_report_candidate(source):
+            return None
         if not source.is_file():
             if strict:
                 raise FileNotFoundError(f"报告文件不存在：{filepath}")
@@ -451,8 +205,6 @@ def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False, expected_d
             if report_file_identity(source) != identity:
                 raise OSError("报告已更新，请重新同步")
             if expected_destination is not None:
-                from .services.report_finalization import report_digest
-
                 if report_digest(destination) not in {expected_destination, report_digest(source)}:
                     raise OSError("归档已有改动，已保留原文件")
             os.replace(temporary, destination)
@@ -472,487 +224,15 @@ def sync_to_obsidian(filepath, obsidian_output_path, *, strict=False, expected_d
                 LOGGER.warning("Could not clean up a temporary Obsidian copy")
 
 
-# ── Weekly / Monthly report helpers ─────────────────────────────────
-
-def _week_dates(year, week_number):
-    """Return list of 7 date strings (Mon-Sun) for an ISO week number."""
-    from datetime import date, timedelta
-    jan4 = date(year, 1, 4)
-    monday = jan4 - timedelta(days=jan4.isoweekday() - 1) + timedelta(weeks=week_number - 1)
-    return [(monday + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
-
-
-def _month_dates(year, month):
-    """Return list of date strings for all days in a month."""
-    from datetime import date, timedelta
-    import calendar
-    days_in_month = calendar.monthrange(year, month)[1]
-    first = date(year, month, 1)
-    return [(first + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days_in_month)]
-
-
-def _sparkline(values, width=20, max_val=None):
-    """Return a text-based sparkline bar using Unicode block characters."""
-    if not values:
-        return ""
-    max_val = max_val or max(values) or 1
-    chars = " ▁▂▃▄▅▆▇█"
-    result = []
-    for v in values:
-        idx = min(8, int(v / max_val * 8)) if max_val > 0 else 0
-        result.append(chars[idx])
-    return "".join(result)
-
-
-def _delta_text(curr, prev):
-    """Return comparison text like '↑12%' or '↓15%' or '新增' or '-'.
-
-    Values are in seconds.
-    """
-    if prev == 0:
-        return "新增" if curr > 0 else "-"
-    if curr == 0:
-        return "-"
-    diff_pct = round((curr - prev) / prev * 100)
-    if diff_pct == 0:
-        return "持平"
-    direction = "↑" if diff_pct > 0 else "↓"
-    return f"{direction}{abs(diff_pct)}%"
-
-
-def _activity_ratio_delta_text(current: int, previous: int | None) -> str:
-    if previous is None:
-        return "无可比数据"
-    delta = int(current) - int(previous)
-    if delta == 0:
-        return "持平"
-    return f"{delta:+d} 个百分点"
-
-
-def _query_prev_period(read_conn, db_path, dates, period_type):
-    """Query previous period (week or month) stats for comparison.
-
-    Returns dict with keys: effective_seconds, work_seconds, video_seconds, active_days
-    """
-    from datetime import date, timedelta
-    first = date.fromisoformat(dates[0])
-    last = date.fromisoformat(dates[-1])
-    if period_type == "week":
-        prev_last = first - timedelta(days=1)
-        prev_first = prev_last - timedelta(days=6)
-    else:  # month
-        prev_last = first - timedelta(days=1)
-        prev_first = date(prev_last.year, prev_last.month, 1)
-    prev_dates = []
-    d = prev_first
-    while d <= prev_last:
-        prev_dates.append(d.strftime("%Y-%m-%d"))
-        d += timedelta(days=1)
-
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(prev_dates))
-        row = conn.execute(
-            f"""
-            SELECT SUM(effective_seconds) as eff,
-                   SUM(idle_seconds) as idle,
-                   SUM(CASE WHEN category_key IN ('ai_tools','coding','office','reading','creative')
-                       THEN effective_seconds ELSE 0 END) as work,
-                   SUM(CASE WHEN category_key IN ('video','gaming')
-                       THEN effective_seconds ELSE 0 END) as entertain,
-                   COUNT(DISTINCT date) as days
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-            """,
-            prev_dates,
-        ).fetchone()
-    return {
-        "effective_seconds": row["eff"] or 0,
-        "idle_seconds": row["idle"] or 0,
-        "work_seconds": row["work"] or 0,
-        "video_seconds": row["entertain"] or 0,
-        "active_days": row["days"] or 0,
-    }
-
-
-def _query_best_days(read_conn, db_path, dates, n=3):
-    """Return top N days by work learning seconds: [(date, work_seconds, effective_seconds), ...]"""
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(dates))
-        rows = conn.execute(
-            f"""
-            SELECT date,
-                   SUM(CASE WHEN category_key IN ('ai_tools','coding','office','reading','creative')
-                       THEN effective_seconds ELSE 0 END) as work_seconds,
-                   SUM(effective_seconds) as effective_seconds
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-            GROUP BY date
-            ORDER BY work_seconds DESC
-            LIMIT ?
-            """,
-            dates + [n],
-        ).fetchall()
-    return [(r["date"], r["work_seconds"], r["effective_seconds"]) for r in rows]
-
-
-def _query_biggest_sink(read_conn, db_path, dates):
-    """Return the top entertainment app: (process_name, effective_seconds, category_key) or None."""
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(dates))
-        row = conn.execute(
-            f"""
-            SELECT process_name, category_key,
-                   SUM(effective_seconds) as effective_seconds
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-              AND category_key IN ('video', 'gaming')
-            GROUP BY process_name
-            ORDER BY effective_seconds DESC
-            LIMIT 1
-            """,
-            dates,
-        ).fetchone()
-    if row and row["effective_seconds"]:
-        return (row["process_name"], row["effective_seconds"], row["category_key"])
-    return None
-
-
-def _query_peak_hours(read_conn, db_path, dates):
-    """Return the top 2 most active hour ranges like ['10:00-12:00', '14:00-16:00']."""
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(dates))
-        rows = conn.execute(
-            f"""
-            SELECT CAST(substr(start_time, 12, 2) AS INTEGER) as hour,
-                   SUM(effective_seconds) as effective_seconds
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-              AND effective_seconds > 0
-            GROUP BY hour
-            ORDER BY effective_seconds DESC
-            """,
-            dates,
-        ).fetchall()
-
-    if not rows:
-        return []
-
-    # Merge adjacent hours into ranges
-    hours_sorted = sorted([(r["hour"], r["effective_seconds"]) for r in rows],
-                          key=lambda x: -x[1])
-    ranges = []
-    used = set()
-    for h, _ in hours_sorted[:4]:
-        if h in used:
-            continue
-        # Find if this hour is part of a cluster
-        cluster = [h]
-        for offset in [1, -1]:
-            nh = h + offset
-            while 0 <= nh <= 23 and nh in {r[0] for r in hours_sorted} and nh not in used:
-                cluster.append(nh)
-                used.add(nh)
-                nh += offset
-        used.add(h)
-        cluster.sort()
-        ranges.append(f"{cluster[0]:02d}:00-{cluster[-1]+1:02d}:00")
-        if len(ranges) >= 2:
-            break
-    return ranges
-
-
-def _query_keywords(read_conn, db_path, dates, n=8):
-    """Extract top keywords from app names and window titles."""
-    import re
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(dates))
-        rows = conn.execute(
-            f"""
-            SELECT process_name, normalized_title
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-              AND effective_seconds > 0
-            """,
-            dates,
-        ).fetchall()
-
-    # Collect word frequencies
-    word_freq = {}
-    stop_words = {"exe", "com", "www", "http", "https", "the", "and", "for", "app",
-                  "window", "page", "文件", "页面", "新建", "编辑", "查看"}
-
-    for row in rows:
-        proc = (row["process_name"] or "").replace(".exe", "")
-        title = row["normalized_title"] or ""
-
-        tokens = []
-        # Extract meaningful tokens from process_name
-        for token in re.split(r'[^a-zA-Z一-鿿㐀-䶿0-9]+', proc):
-            token = token.strip()
-            if len(token) >= 2 and token.lower() not in stop_words:
-                tokens.append(token)
-
-        # Extract meaningful tokens from window title
-        for token in re.split(r'[\s\-—|/]+', title):
-            token = token.strip()
-            if len(token) >= 2 and token.lower() not in stop_words:
-                tokens.append(token)
-
-        for token in tokens:
-            word_freq[token] = word_freq.get(token, 0) + 1
-
-    # Return top N
-    sorted_words = sorted(word_freq.items(), key=lambda x: -x[1])
-    return [w for w, _ in sorted_words[:n]]
-
-
-def _query_top_work_apps(read_conn, db_path, dates, n=3):
-    """Return top N work-category apps by effective_seconds."""
-    with read_conn(db_path) as conn:
-        placeholders = ",".join("?" * len(dates))
-        rows = conn.execute(
-            f"""
-            SELECT process_name,
-                   SUM(effective_seconds) as effective_seconds
-            FROM activity_sessions
-            WHERE date IN ({placeholders})
-              AND category_key IN ('ai_tools','coding','office','reading','creative')
-            GROUP BY process_name
-            ORDER BY effective_seconds DESC
-            LIMIT ?
-            """,
-            dates + [n],
-        ).fetchall()
-    return [(r["process_name"], r["effective_seconds"]) for r in rows]
-
-
-def _query_month_heatmap(read_conn, db_path, year, month):
-    """Return list of (day, weekday, effective_seconds, work_seconds) for heatmap."""
-    import calendar
-    from datetime import date
-    days_in_month = calendar.monthrange(year, month)[1]
-    first = date(year, month, 1)
-
-    with read_conn(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT date,
-                   SUM(effective_seconds) as effective_seconds,
-                   SUM(CASE WHEN category_key IN ('ai_tools','coding','office','reading','creative')
-                       THEN effective_seconds ELSE 0 END) as work_seconds
-            FROM activity_sessions
-            WHERE date >= ? AND date <= ?
-            GROUP BY date
-            ORDER BY date
-            """,
-            (first.strftime("%Y-%m-%d"), date(year, month, days_in_month).strftime("%Y-%m-%d")),
-        ).fetchall()
-
-    by_date = {}
-    for r in rows:
-        by_date[r["date"]] = (r["effective_seconds"] or 0, r["work_seconds"] or 0)
-
-    result = []
-    for day in range(1, days_in_month + 1):
-        d = date(year, month, day)
-        date_str = d.strftime("%Y-%m-%d")
-        eff, work = by_date.get(date_str, (0, 0))
-        result.append((day, d.weekday(), eff, work))
-    return result
-
-
-def _calculate_weekly_efficiency(daily):
-    """Return 0-100 score and grade for the week."""
-    work_total = sum(d["work_seconds"] for d in daily)
-    video_total = sum(d["video_seconds"] for d in daily)
-    eff_total = sum(d["effective_seconds"] for d in daily)
-    if eff_total < 3600:
-        return None, "数据不足"
-    ratio = work_total / eff_total if eff_total > 0 else 0
-    score = round(ratio * 100)
-    if video_total > 5400 * 7:
-        penalty = min(30, (video_total - 5400 * 7) // (1800 * 7) * 5)
-        score = max(0, score - penalty)
-    score = min(100, score)
-    if score >= 80:
-        grade = "优秀"
-    elif score >= 60:
-        grade = "良好"
-    elif score >= 40:
-        grade = "一般"
-    else:
-        grade = "需改进"
-    return score, grade
-
-
-def _efficiency_grade(work_pct):
-    """Return letter grade based on work percentage."""
-    if work_pct >= 60:
-        return "A"
-    elif work_pct >= 50:
-        return "B+"
-    elif work_pct >= 40:
-        return "B"
-    elif work_pct >= 30:
-        return "C"
-    else:
-        return "D"
-
-
-def _gen_weekly_summary(stats, prev, best_days, peak_hours, sink, days_with_data):
-    """Generate a natural-language weekly summary from data."""
-    totals = stats["totals"]
-    eff = totals["effective_seconds"]
-    work = totals["work_seconds"]
-    video = totals["video_seconds"]
-    work_pct = round(work / eff * 100) if eff > 0 else 0
-    grade = _efficiency_grade(work_pct)
-
-    parts = []
-
-    # Overall
-    parts.append(f"本周总活跃{fmt_seconds(eff)}。")
-    parts.append(f"工作学习占比{work_pct}%")
-
-    # Week-over-week comparison
-    if prev["effective_seconds"] > 0:
-        work_delta = _delta_text(work, prev["work_seconds"])
-        video_delta = _delta_text(video, prev["video_seconds"])
-        if "↑" in work_delta or "↓" in work_delta:
-            parts.append(f"，较上周{work_delta}")
-        if "↑" in video_delta or "↓" in video_delta:
-            parts.append(f"，娱乐{video_delta}")
-
-    parts.append("。")
-
-    # Peak hours
-    if peak_hours:
-        parts.append(f"最专注时段集中在{'、'.join(peak_hours)}。")
-
-    # Top work apps for productivity mention
-    work_apps = [
-        app for app in stats["by_app"]
-        if app.get("category_key") in WORK_CATEGORY_KEYS
-    ][:3]
-    if work_apps:
-        app_names = [a["process_name"].replace(".exe", "") for a in work_apps]
-        parts.append(f"{'、'.join(app_names)}是本周主要生产力工具。")
-
-    # Entertainment
-    if sink:
-        sink_name, sink_sec, _ = sink
-        sink_name = sink_name.replace(".exe", "")
-        ent_total = video
-        sink_pct = round(sink_sec / ent_total * 100) if ent_total > 0 else 0
-        parts.append(f"娱乐时间主要集中在{sink_name}（{fmt_seconds(sink_sec)}，占娱乐{sink_pct}%）。")
-
-    # Suggestion
-    if work_pct < 30:
-        parts.append("建议下周增加工作学习投入时间。")
-    elif work_pct >= 50:
-        parts.append("继续保持，下周争取更上一层楼。")
-
-    parts.append(f"整体效率评分：{grade}。")
-
-    return "".join(parts)
-
-
-def _gen_monthly_summary(stats, prev, best_day, top_work_apps, days_with_data, total_days):
-    """Generate a natural-language monthly summary from data."""
-    totals = stats["totals"]
-    eff = totals["effective_seconds"]
-    work = totals["work_seconds"]
-    video = totals["video_seconds"]
-    work_pct = round(work / eff * 100) if eff > 0 else 0
-    grade = _efficiency_grade(work_pct)
-
-    parts = []
-    parts.append(f"本月总活跃{fmt_seconds(eff)}。")
-    parts.append(f"工作学习占比{work_pct}%")
-
-    if prev["effective_seconds"] > 0:
-        work_delta = _delta_text(work, prev["work_seconds"])
-        if "↑" in work_delta or "↓" in work_delta:
-            parts.append(f"，较上月{work_delta}")
-
-    parts.append(f"。活跃天数{days_with_data}/{total_days}。")
-
-    # Best day
-    if best_day:
-        date_str, best_work, _ = best_day
-        parts.append(f"本月最专注一天是{date_str[-5:]}，工作学习{fmt_seconds(best_work)}。")
-
-    # Top work apps
-    if top_work_apps:
-        app_names = [a[0].replace(".exe", "") for a in top_work_apps[:3]]
-        parts.append(f"{'、'.join(app_names)}成为本月核心生产力工具。")
-
-    # Entertainment
-    ent_pct = round(video / eff * 100) if eff > 0 else 0
-    if ent_pct > 20:
-        parts.append(f"娱乐休闲占比{ent_pct}%，")
-        if ent_pct > 40:
-            parts.append("偏高，下月建议控制。")
-        else:
-            parts.append("在合理范围内。")
-
-    parts.append(f"整体效率评分：{grade}。")
-
-    return "".join(parts)
-
-
-def _weekly_goal_lines(db_path: str, dates: list[str]) -> list[str]:
-    """Local plan/input/outcome evidence; never infer accomplishment from time."""
-    import sqlite3
-    from .app_paths import AppPaths
-    from .services.daily_goal_service import GoalStore, build_weekly_review
-    from .services.task_decision_service import TaskDecisionStore
-
-    heading = ["## 🎯 计划 / 投入 / 已确认成果", ""]
-    directory = AppPaths.from_database(db_path).intelligence_dir
-    try:
-        state = GoalStore(directory).load()
-        if not any(state["days"].get(day) for day in dates):
-            return heading + ["本周未设置每日目标。", ""]
-        sessions = database.query_sessions_for_dates(db_path, dates)
-        has_task_goal = any(goal["target_kind"] == "task"
-                            for day in dates for goal in state["days"].get(day, []))
-        assignments = (TaskDecisionStore(directory).load()["assignments"]
-                       if has_task_goal else {})
-        review = build_weekly_review(dates, state, sessions, assignments)
-    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error):
-        return heading + ["目标数据暂不可读；原有周报统计不受影响。", ""]
-
-    def safe_title(value: str) -> str:
-        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
-
-    lines = heading + ["| 日期 | 目标 | 计划 | 可信投入 | 偏差 | 成果证据 |",
-                       "|---|---|---:|---:|---:|---|" ]
-    for item in review["rows"]:
-        planned = (fmt_seconds(item["planned_seconds"])
-                   if item["planned_seconds"] is not None else "成果型")
-        actual = (fmt_seconds(item["actual_seconds"])
-                  if item["actual_seconds"] is not None else
-                  "证据不足" if item["type"] == "time_commitment" else "—")
-        difference = item["difference_seconds"]
-        gap = ("少 " + fmt_seconds(difference) if difference > 0 else
-               "多 " + fmt_seconds(-difference) if difference < 0 else "持平") if difference is not None else "—"
-        evidence = item["outcome_evidence"] or (
-            "部分证据不可比" if item["evidence_status"] == "untrusted" else "—"
-        )
-        lines.append(f"| {item['day']} | {safe_title(item['title'])} | {planned} | {actual} | {gap} | {evidence} |")
-    lines.extend(["", "> 时间目标达到计划时长不等于成果完成；成果栏只记录用户手动确认。", ""])
-    return lines
-
 
 def export_weekly_report(db_path, year, week_number, output_dir):
     """Generate the weekly report from the same mixed-history snapshot."""
-    dates = _week_dates(year, week_number)
+    dates = week_dates(year, week_number)
     path = os.path.join(output_dir, f"{dates[0]}_{dates[-1]}_weekly.md")
-    return _export_v2(db_path, "weekly", dates, path)
+    return _export_v2(db_path, "weekly", dates, path, output_dir=output_dir)
 
 
 def export_monthly_report(db_path, year, month, output_dir):
     """Generate the monthly report without AI or changes to recorded seconds."""
     path = os.path.join(output_dir, f"{year}-{month:02d}_monthly.md")
-    return _export_v2(db_path, "monthly", _month_dates(year, month), path)
+    return _export_v2(db_path, "monthly", month_dates(year, month), path, output_dir=output_dir)

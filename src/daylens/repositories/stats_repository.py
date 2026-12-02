@@ -6,6 +6,7 @@ import hashlib
 import json
 
 import re
+import sqlite3
 from pathlib import Path
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -77,6 +78,8 @@ def _empty_trusted_summary() -> dict:
 
 
 def _strict_integer(value) -> tuple[int, bool]:
+    if type(value) is int:
+        return value, True
     if value is None:
         return 0, False
     try:
@@ -907,15 +910,28 @@ def query_sessions_overlapping(
     with read_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT * FROM activity_sessions
-            WHERE (start_time < ? AND end_time > ?)
-               OR (date = substr(?, 1, 10)
-                   AND (datetime(start_time) IS NULL
-                        OR datetime(end_time) IS NULL
-                        OR datetime(end_time) <= datetime(start_time)))
-            ORDER BY start_time, id
+            WITH matching_rows AS (
+                SELECT id FROM activity_sessions
+                WHERE start_time >= substr(:start, 1, 10)
+                    AND start_time < :end AND end_time > :start
+                UNION ALL
+                SELECT id FROM activity_sessions
+                WHERE start_time < substr(:start, 1, 10)
+                    AND start_time < :end AND end_time > :start
+                    AND substr(start_time, 1, 10) <> substr(end_time, 1, 10)
+                UNION ALL
+                SELECT id FROM activity_sessions
+                WHERE date = substr(:start, 1, 10)
+                    AND (datetime(start_time) IS NULL
+                         OR datetime(end_time) IS NULL
+                         OR datetime(end_time) <= datetime(start_time))
+            ), candidate_ids AS (SELECT DISTINCT id FROM matching_rows)
+            SELECT sessions.* FROM candidate_ids
+            CROSS JOIN activity_sessions AS sessions
+            WHERE sessions.id = candidate_ids.id
+            ORDER BY sessions.start_time, sessions.id
             """,
-            (end_time, start_time, start_time),
+            {"start": start_time, "end": end_time},
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -926,15 +942,23 @@ def query_completed_history_revision(
     start_date: str,
     end_date: str,
 ) -> tuple | None:
-    """Fingerprint completed evidence, including in-place classification edits.
-
-    Hash mutable session evidence instead of counts/version sets. Legacy samples
-    are append/delete-only in DayLens, so retain a cheap SQL identity for them;
-    pulling every per-tick sample into Python would defeat the history cache.
-    """
-
+    """Read transactionally maintained date revisions, with a legacy fallback."""
     try:
         with read_conn(db_path) as conn:
+            try:
+                revisions = conn.execute(
+                    "SELECT schema_meta.value, activity_day_revisions.date, activity_day_revisions.revision "
+                    "FROM schema_meta LEFT JOIN activity_day_revisions ON activity_day_revisions.date BETWEEN ? AND ? "
+                    "WHERE schema_meta.key = 'activity_revision_epoch' ORDER BY activity_day_revisions.date",
+                    (start_date, end_date),
+                ).fetchall()
+            except sqlite3.OperationalError as error:
+                if "no such table" not in str(error).casefold():
+                    raise
+                revisions = []
+            if revisions:
+                return ("history-revision-v3", revisions[0][0],
+                        *(f"{day}:{revision}" for _, day, revision in revisions if day is not None))
             digest = hashlib.sha256()
             conn.execute("SAVEPOINT completed_history_revision")
             try:
@@ -1027,32 +1051,33 @@ def query_timeline_sessions(read_conn, db_path: str, date_str: str) -> list[dict
 def count_consecutive_days(read_conn, db_path: str) -> int:
     today = datetime.now().date()
     expected_date = today
+    expected_text = today.isoformat()
     count = 0
     with read_conn(db_path) as conn:
         rows = conn.execute(_CONSECUTIVE_DAYS_QUERY, (today.isoformat(),))
         for row in rows:
-            if (
-                str(row["metric_version"] or "") != "attention-v1"
-                or str(row["category_key"] or "") not in WORK_CATEGORY_KEYS
-                or session_row_is_anomalous(row)
-            ):
-                continue
             raw_date = str(row["date"] or "")
+            if raw_date > expected_text:
+                # The indexed query orders ISO dates newest first. Once a
+                # day has qualified its remaining sessions cannot change it.
+                continue
             try:
                 parsed = datetime.strptime(raw_date, "%Y-%m-%d").date()
             except (TypeError, ValueError, OverflowError):
                 continue
             if parsed.isoformat() != raw_date:
                 continue
-            if parsed == expected_date:
-                count += 1
-                expected_date -= timedelta(days=1)
-                continue
-            if parsed > expected_date:
-                # More than one valid session may exist on the counted day.
-                continue
             if parsed < expected_date:
                 break
+            if (
+                str(row["metric_version"] or "") != "attention-v1"
+                or str(row["category_key"] or "") not in WORK_CATEGORY_KEYS
+                or session_row_is_anomalous(row)
+            ):
+                continue
+            count += 1
+            expected_date -= timedelta(days=1)
+            expected_text = expected_date.isoformat()
     return count
 
 

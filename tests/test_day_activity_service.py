@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import random
 import sqlite3
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta
 
@@ -253,6 +254,59 @@ def test_interval_query_surfaces_malformed_selected_day_rows_in_same_read(tmp_pa
     assert result["status"] == "partial" and result["warnings"]
     assert result["events"] == []
     assert db_path.read_bytes() == before
+
+
+def test_interval_query_combines_cross_day_subday_and_damaged_rows_without_duplicates(tmp_path):
+    from daylens import database
+
+    path = str(tmp_path / "interval.db")
+    conn = database.init_db(path)
+    try:
+        conn.executemany(
+            "INSERT INTO activity_sessions(session_id,start_time,end_time,date) VALUES (?,?,?,?)",
+            [
+                ("cross", "2026-10-20 23:00:00", "2026-10-24 13:30:00", "2026-10-20"),
+                ("touch", "2026-10-24 11:50:00", "2026-10-24 12:00:00", "2026-10-24"),
+                ("same", "2026-10-24 11:50:00", "2026-10-24 12:01:00", "2026-10-23"),
+                ("inside", "2026-10-24 12:25:00", "2026-10-24 12:30:00", "2026-10-24"),
+                ("damaged", "2026-10-24 12:20:00", "2026-10-24 12:10:00", "2026-10-24"),
+                ("after", "2026-10-24 13:00:00", "2026-10-24 13:01:00", "2026-10-24"),
+            ],
+        )
+        conn.commit()
+    finally:
+        database.close_db(conn)
+    rows = database.query_sessions_overlapping(path, "2026-10-24 12:00:00", "2026-10-24 13:00:00")
+    assert [row["session_id"] for row in rows] == ["cross", "same", "damaged", "inside"]
+
+
+def test_interval_query_skips_unrelated_historical_rows(tmp_path):
+    from daylens import database
+    from daylens.repositories.stats_repository import query_sessions_overlapping
+
+    path = str(tmp_path / "interval.db")
+    conn = database.init_db(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.executemany(
+            "INSERT INTO activity_sessions(session_id,date,start_time,end_time) VALUES (?,?,?,?)",
+            ((f"older-{i}", "2025-01-01", "2025-01-01 09:00:00", "2025-01-01 09:01:00")
+             for i in range(10_000)),
+        )
+        conn.execute(
+            "INSERT INTO activity_sessions(session_id,date,start_time,end_time) VALUES (?,?,?,?)",
+            ("selected", DAY, f"{DAY} 09:00:00", f"{DAY} 09:01:00"),
+        )
+        conn.commit()
+        vm_intervals = []
+        conn.set_progress_handler(lambda: vm_intervals.append(True) or 0, 1_000)
+        result = query_sessions_overlapping(
+            lambda _: nullcontext(conn), path, f"{DAY} 00:00:00", "2026-10-25 00:00:00"
+        )
+        assert [session["session_id"] for session in result] == ["selected"]
+        assert len(vm_intervals) < 20
+    finally:
+        database.close_db(conn)
 
 
 def test_missing_normalized_title_uses_exact_raw_title_boundary():

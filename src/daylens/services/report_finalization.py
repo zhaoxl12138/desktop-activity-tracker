@@ -3,71 +3,29 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from datetime import date, timedelta
 from pathlib import Path
 from tempfile import mkdtemp
 
 from .. import database, exporter
 from .intelligence_state import atomic_json
-from .report_sections import REPORT_WRITE_LOCK, report_file_identity, summary_section
+from .report_archive import monthly_report_path, weekly_report_path
+from .report_evidence_service import list_recorded_dates
+from .report_sections import (
+    _load_state, _state_path, is_report_candidate,
+    replace_report_text, report_digest, report_file_identity,
+    report_state_lock, report_status_entries,
+)
 
 
-def _state_path(reports_dir):
-    return Path(reports_dir) / "report-finalization.json"
-
-
-def _load_state(reports_dir):
-    try:
-        state = json.loads(_state_path(reports_dir).read_text(encoding="utf-8"))
-        if state.get("version") == 1 and isinstance(state.get("entries"), dict):
-            state["entries"] = {name: entry for name, entry in state["entries"].items()
-                                if isinstance(entry, dict)}
-            return state
-    except (OSError, ValueError, AttributeError):
-        pass
-    return {"version": 1, "entries": {}}
-
-
-def report_status_entries(reports_dir):
-    return _load_state(reports_dir)["entries"]
-
-
-def report_digest(path, *, native_only=False):
-    try:
-        content = Path(path).read_bytes()
-    except FileNotFoundError:
-        return ""
-    if native_only:
-        text = content.decode("utf-8-sig")
-        section = summary_section(text)
-        content = text.replace(section, "", 1).strip().encode("utf-8") if section else text.strip().encode("utf-8")
-    return hashlib.sha256(content).hexdigest()
-
-
-def remember_draft(reports_dir, filename):
-    path = Path(filename)
-    with REPORT_WRITE_LOCK:
-        digest = report_digest(path, native_only=True)
-        if digest:
-            state = _load_state(reports_dir)
-            state["entries"].setdefault(path.name, {})["native"] = digest
-            atomic_json(_state_path(reports_dir), state)
-
-
-def may_refresh_draft(reports_dir, filename):
-    current = report_digest(filename, native_only=True)
-    return not current or current == _load_state(reports_dir)["entries"].get(Path(filename).name, {}).get("native")
-
-
-def sync_managed_report(filepath, obsidian_path, reports_dir, *, state=None):
+def sync_managed_report(filepath, obsidian_path, reports_dir):
     if not obsidian_path:
         return None
     from .report_archive import obsidian_report_destination
 
     target = Path(filepath)
-    state = _load_state(reports_dir) if state is None else state
-    entry = state["entries"].setdefault(target.name, {})
+    if is_report_candidate(target):
+        return None
     destination = obsidian_report_destination(target.name, obsidian_path)
     digest = report_digest(target)
     if not digest:
@@ -76,29 +34,38 @@ def sync_managed_report(filepath, obsidian_path, reports_dir, *, state=None):
     try:
         archived = report_digest(destination)
         if archived != digest:
-            entry["pending"] = relative
-            atomic_json(_state_path(reports_dir), state)
-            previous_destination = entry.get("archive_destination")
-            prior = entry.get("archived", "") if previous_destination in (None, str(destination)) else ""
+            with report_state_lock(reports_dir):
+                state = _load_state(reports_dir)
+                entry = state["entries"].setdefault(target.name, {})
+                entry["pending"] = relative
+                atomic_json(_state_path(reports_dir), state)
+                previous_destination = entry.get("archive_destination")
+                prior = entry.get("archived", "") if previous_destination in (None, str(destination)) else ""
             exporter.sync_to_obsidian(
                 target, obsidian_path, strict=True,
                 expected_destination=prior if archived else "",
             )
     except OSError as error:
-        entry.update(pending=relative, sync_error=str(error))
-        atomic_json(_state_path(reports_dir), state)
+        with report_state_lock(reports_dir):
+            state = _load_state(reports_dir)
+            state["entries"].setdefault(target.name, {}).update(pending=relative, sync_error=str(error))
+            atomic_json(_state_path(reports_dir), state)
         raise
-    if (entry.get("archived") != digest or "pending" in entry
-            or entry.get("archive_destination") != str(destination)):
-        entry.pop("pending", None)
-        entry.pop("sync_error", None)
-        entry["archived"] = digest
-        entry["archive_destination"] = str(destination)
-        atomic_json(_state_path(reports_dir), state)
+    with report_state_lock(reports_dir):
+        state = _load_state(reports_dir)
+        entry = state["entries"].setdefault(target.name, {})
+        if (entry.get("archived") != digest or "pending" in entry
+                or entry.get("archive_destination") != str(destination)):
+            if report_digest(target) == digest:
+                entry.pop("pending", None)
+                entry.pop("sync_error", None)
+            entry["archived"] = digest
+            entry["archive_destination"] = str(destination)
+            atomic_json(_state_path(reports_dir), state)
     return str(destination)
 
 
-def approve_report_candidate(original, candidate, reports_dir, obsidian_path, expected_identity):
+def approve_report_candidate(original, candidate, reports_dir, obsidian_path, expected_identity, *, db_path=None):
     """Install an explicitly approved final after preserving the versions it replaces."""
     from .report_archive import obsidian_report_destination
 
@@ -120,7 +87,7 @@ def approve_report_candidate(original, candidate, reports_dir, obsidian_path, ex
         except FileNotFoundError:
             return None
 
-    with REPORT_WRITE_LOCK:
+    with report_state_lock(root):
         if report_file_identity(candidate) != expected_identity:
             raise ValueError("终稿已更新，请刷新并重新核对。")
         state = _load_state(root)
@@ -131,6 +98,12 @@ def approve_report_candidate(original, candidate, reports_dir, obsidian_path, ex
         approved = candidate.read_bytes()
         if report_file_identity(candidate) != expected_identity:
             raise ValueError("终稿已更新，请刷新并重新核对。")
+        if db_path is not None:
+            from .report_goal_evidence import native_goal_freshness
+
+            freshness, message = native_goal_freshness(db_path, approved.decode("utf-8-sig"))
+            if freshness in {"stale", "unverifiable"}:
+                raise ValueError(message)
         previous = read_existing(original)
         destination = obsidian_report_destination(candidate.name, obsidian_path) if obsidian_path else None
         archived = read_existing(destination) if destination is not None else None
@@ -146,7 +119,7 @@ def approve_report_candidate(original, candidate, reports_dir, obsidian_path, ex
         if read_existing(original) != previous:
             raise OSError("原稿已更新，请刷新并重新核对。")
 
-        exporter._replace_report_text(str(original), approved)
+        replace_report_text(str(original), approved)
         try:
             entry.update(review=False, native=report_digest(original, native_only=True))
             if destination is not None:
@@ -159,7 +132,7 @@ def approve_report_candidate(original, candidate, reports_dir, obsidian_path, ex
             if previous is None:
                 original.unlink(missing_ok=True)
             else:
-                exporter._replace_report_text(str(original), previous)
+                replace_report_text(str(original), previous)
             raise
 
     result = {"path": str(original), "history": str(history) if history else "", "synced_path": None}
@@ -193,16 +166,18 @@ def _periods(recorded, today, since):
 
 
 def close_recorded_periods(db_path, reports_dir, obsidian_path, *, today=None):
-    from .reports_service import list_recorded_dates, monthly_report_path, weekly_report_path
+    from .report_goal_evidence import report_goal_revision
 
     today = today or date.today()
     generated, failures = [], []
-    state = _load_state(reports_dir)
-    try:
-        since = date.fromisoformat(state["since"])
-    except (KeyError, ValueError, TypeError):
-        since = today
-        state["since"] = today.isoformat()
+    with report_state_lock(reports_dir):
+        state = _load_state(reports_dir)
+        try:
+            since = date.fromisoformat(state["since"])
+        except (KeyError, ValueError, TypeError):
+            since = today
+            state["since"] = today.isoformat()
+            atomic_json(_state_path(reports_dir), state)
     base = Path(reports_dir)
     attempted = set()
     recorded = set()
@@ -223,16 +198,20 @@ def close_recorded_periods(db_path, reports_dir, obsidian_path, *, today=None):
             revision = database.query_completed_history_revision(db_path, first.isoformat(), last.isoformat())
             if revision is None:
                 continue
-            revision = list(revision)
-            with REPORT_WRITE_LOCK:
+            days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
+            revision = {"history": list(revision), "goals": report_goal_revision(db_path, days)}
+            with report_state_lock(reports_dir):
+                state = _load_state(reports_dir)
                 entry = state["entries"].setdefault(canonical.name, {})
                 current = report_digest(canonical, native_only=True)
                 review = bool(current and current != entry.get("native"))
                 target = base / "finals-to-review" / kind / canonical.name if review else canonical
                 if entry.get("revision") != revision or entry.get("review") != review or not target.is_file():
-                    days = [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
                     previous = report_digest(canonical)
-                    exporter._export_v2(db_path, kind, days, target, preserve_from=canonical)
+                    exporter._export_v2(
+                        db_path, kind, days, target, preserve_from=canonical,
+                        expected_native=current if not review else None,
+                    )
                     entry.update(revision=revision, review=review)
                     if not review:
                         entry.setdefault("archived", previous)
@@ -241,11 +220,11 @@ def close_recorded_periods(db_path, reports_dir, obsidian_path, *, today=None):
                     generated.append(str(target))
             if obsidian_path and not review:
                 attempted.add(target.name)
-                sync_managed_report(target, obsidian_path, reports_dir, state=state)
+                sync_managed_report(target, obsidian_path, reports_dir)
         except Exception as error:
             failures.append({"path": str(canonical), "error": str(error)})
     if obsidian_path:
-        for name, entry in tuple(state["entries"].items()):
+        for name, entry in report_status_entries(reports_dir).items():
             pending = entry.get("pending")
             if not pending or name in attempted or entry.get("review"):
                 continue
@@ -253,9 +232,7 @@ def close_recorded_periods(db_path, reports_dir, obsidian_path, *, today=None):
             if target.name != name or not target.is_relative_to(base.resolve()):
                 continue
             try:
-                sync_managed_report(target, obsidian_path, reports_dir, state=state)
+                sync_managed_report(target, obsidian_path, reports_dir)
             except Exception as error:
                 failures.append({"path": str(target), "error": str(error)})
-    if not _state_path(reports_dir).exists():
-        atomic_json(_state_path(reports_dir), state)
     return {"generated_paths": generated, "sync_failures": failures}

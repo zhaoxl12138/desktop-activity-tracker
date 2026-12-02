@@ -50,7 +50,7 @@ def decision_command(function):
 
 @decision_command
 def set_decision_enabled(directory, identity, enabled):
-    from .intelligence_evidence import set_pattern_enabled
+    from .classification_patterns import set_pattern_enabled
     rows = read_state(directory, 'manual_decisions.json', {})
     if identity not in rows:
         raise ValueError('决定已不存在，请刷新')
@@ -63,7 +63,7 @@ def set_decision_enabled(directory, identity, enabled):
 
 @decision_command
 def update_decision_category(directory, identity, category, *, categories=None):
-    from .intelligence_evidence import update_pattern_category
+    from .classification_patterns import update_pattern_category
     from ..category_registry import category_choices
     rows = read_state(directory, 'manual_decisions.json', {})
     row = rows.get(identity)
@@ -80,7 +80,7 @@ def update_decision_category(directory, identity, category, *, categories=None):
 
 @decision_command
 def delete_decision(directory, identity):
-    from .intelligence_evidence import delete_pattern
+    from .classification_patterns import delete_pattern
     rows = read_state(directory, 'manual_decisions.json', {})
     row = rows.pop(identity, None)
     if row is None:

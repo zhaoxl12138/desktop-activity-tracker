@@ -1,19 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
+import os
 from pathlib import Path
-
-
-project_root = Path.cwd()
-stale_onefile_exe = project_root / "dist" / "DayLens.exe"
-if stale_onefile_exe.exists():
-    stale_onefile_exe.unlink()
 
 
 a = Analysis(
     ['src\\daylens\\main.py'],
     pathex=[],
     binaries=[],
-    datas=[('config', 'config'), ('assets', 'assets')],
+    datas=[
+        ('config/config.example.yaml', 'config'),
+        ('docs/iphone-screen-time-deployment.md', 'docs'),
+        ('assets/icon.ico', 'assets'),
+    ],
     hiddenimports=['yaml', 'PySide6', 'psutil', 'pycaw', 'comtypes', 'win32timezone'],
     hookspath=[],
     hooksconfig={},
@@ -22,6 +22,11 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+if origin_file := os.environ.get("DAYLENS_BUILD_ORIGINS"):
+    origins = {source for entries in (a.pure, a.binaries, a.datas, a.scripts)
+               for _, source, _ in entries if source}
+    Path(origin_file).write_text(json.dumps(sorted(origins)), encoding="utf-8")
+
 pyz = PYZ(a.pure)
 
 exe = EXE(

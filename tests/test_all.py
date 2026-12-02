@@ -315,21 +315,11 @@ def test_exporter():
         content = open(md_path, 'r', encoding='utf-8').read()
         check("工作学习" in content, "markdown contains 工作学习")
         check("娱乐休闲" in content, "markdown contains 娱乐休闲")
+        check("## 目标与成果" in content, "markdown includes report v2 goals")
 
     # Export CSV
     csv_path = exporter.export_csv(db_path, today, tmpdir)
     check(os.path.exists(csv_path), f"CSV file created: {csv_path}")
-
-    # Efficiency score
-    # work=3000, entertainment=1800, effective=4800
-    # score = work/effective * 100 = 3000/4800 * 100 = 62.5 ≈ 62
-    # video penalty: 1800 < 5400 → no penalty
-    score = exporter._calculate_efficiency_score(3000, 1800, 4800)
-    check(score == 62, f"efficiency score = 62 (got {score})")
-
-    # Score with no data
-    score_none = exporter._calculate_efficiency_score(0, 0, 0)
-    check(score_none is None, "no activity → None score")
 
     conn.close()
     shutil.rmtree(tmpdir)

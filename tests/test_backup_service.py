@@ -93,3 +93,59 @@ def test_restore_refuses_destination_inside_backup_and_invalid_database(tmp_path
         backup_service.restore_backup_copy(root, tmp_path)
     assert list(tmp_path.glob("restored-*")) == []
     assert list(tmp_path.glob(".daylens-snapshot-*")) == []
+
+
+def test_daily_backup_tracks_source_and_skips_unpublished_update_backup(tmp_path, monkeypatch):
+    monkeypatch.setattr(backup_service, "get_data_dir", lambda: str(tmp_path))
+    first = AppPaths.from_database(tmp_path / "a.db")
+    second = AppPaths.from_database(tmp_path / "b.db")
+    for paths in (first, second):
+        database.close_db(database.init_db(str(paths.database)))
+    today = date(2026, 12, 1)
+    config = tmp_path / "config.yaml"
+    saved_first = backup_service.create_backup(first, config, today=today)
+    assert not backup_service.daily_backup_exists(second, today)
+    saved_second = backup_service.create_backup(second, config, today=today)
+    assert saved_first != saved_second
+
+    unfinished = first.backups_dir / "before-update-unfinished"
+    unfinished.mkdir()
+    (unfinished / "usage.db").write_bytes(b"unfinished")
+    assert backup_service.latest_backup(first) == saved_first
+    assert backup_service.latest_backup(second) == saved_second
+    update = backup_service.create_backup(second, config, before_update="fixture")
+    assert backup_service.latest_backup(second) == update
+
+
+def test_backup_replays_committed_sqlite_and_json_before_renaming_database(tmp_path, monkeypatch):
+    from pathlib import Path
+    from daylens.services import classification_state_service as state
+
+    monkeypatch.setattr(backup_service, "get_data_dir", lambda: str(tmp_path))
+    paths = AppPaths.from_database(tmp_path / "custom.db")
+    connection = database.init_db(str(paths.database))
+    try:
+        real_write = state._raw_write
+
+        def interrupted_replay(path, value):
+            if path.name == "manual_decisions.json":
+                raise OSError("interrupted after SQLite commit")
+            real_write(path, value)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(state, "_raw_write", interrupted_replay)
+            with pytest.raises(OSError, match="after SQLite commit"):
+                with connection, state.state_transaction(
+                    paths.intelligence_dir, sqlite_commit=(paths.database, connection)
+                ):
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute("INSERT INTO settings(key,value) VALUES ('coordinated','committed')")
+                    state.write_state(paths.intelligence_dir, "manual_decisions.json", {"fixture": {"category": "coding"}})
+        assert (paths.intelligence_dir / state._JOURNAL).is_file()
+        snapshot = backup_service.create_backup(paths, Path(tmp_path) / "config.yaml")
+        restored = backup_service.restore_backup_copy(snapshot, tmp_path)
+        assert not (restored / "intelligence" / state._JOURNAL).exists()
+        assert database.load_settings(str(restored / "usage.db"))["coordinated"] == "committed"
+        assert state.read_state(restored / "intelligence", "manual_decisions.json", {})["fixture"]["category"] == "coding"
+    finally:
+        database.close_db(connection)

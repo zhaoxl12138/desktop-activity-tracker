@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import threading
 
+from .report_goal_evidence import native_goal_freshness
 from .report_sections import END, report_file_identity, summary_section
 
 
@@ -84,34 +85,7 @@ class PreviewCache:
 
 
 def native_status(db_path, content):
-    match = re.search(r"<!-- daylens-report:(.*?) -->", content)
-    if not match:
-        return ""
-    try:
-        from ..app_paths import AppPaths
-        from .daily_goal_service import _read
-        from .report_v2_service import goal_plan_fingerprint
-
-        identity = json.loads(match[1])
-        days = identity.get("goal_dates")
-        if (
-            not isinstance(days, list)
-            or len(days) > 31
-            or not identity.get("goal_fingerprint")
-        ):
-            return "原生目标依据无法验证"
-        directory = AppPaths.from_database(db_path).intelligence_dir
-        path = directory / "daily_goals_v1.json"
-        if (directory / "daily_goals_v1.pending.json").exists() or (
-            path.exists() and path.stat().st_size > 8 * 1024 * 1024
-        ):
-            return "原生目标状态更新中，暂无法验证"
-        state = _read(path) or {"days": {}}
-        if goal_plan_fingerprint(state, days) != identity["goal_fingerprint"]:
-            return "目标依据已变化，请手动更新原生报告"
-        return "原生目标依据一致"
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
-        return "原生目标依据无法验证"
+    return native_goal_freshness(db_path, content)[1]
 
 
 def _daily_facts_match(db_path, day, identity):

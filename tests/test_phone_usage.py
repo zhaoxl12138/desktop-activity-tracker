@@ -109,3 +109,37 @@ def test_sync_phone_archive_copies_updates_and_keeps_local_history(tmp_path):
     assert sync_phone_archive(source, local, through=day) == 0
     assert available_phone_days(local, through=day) == [day, date(2026, 11, 25)]
     assert load_phone_usage(local, day, day).apps == [("App B", 7200)]
+
+
+def test_phone_mirror_skips_repeated_reads_and_rechecks_on_new_day_or_refresh(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from daylens.services.phone_usage import PhoneArchiveMirror
+
+    source, local = tmp_path / "Daylog", tmp_path / "DayLens"
+    through = date(2026, 11, 26)
+    _write_day(source, "2026-11-20", "2026-11-21T00:00:05+08:00", "    App A (35分钟)")
+    _write_day(source, "2026-11-25", "2026-11-26T00:00:05+08:00", "    App B (1小时)")
+    mirror = PhoneArchiveMirror()
+    assert mirror.sync(source, local, through).copied == 2
+
+    reads = []
+    original = Path.read_bytes
+
+    def read_bytes(path):
+        reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert mirror.sync(source, local, through).ready
+    assert reads == []
+
+    _write_day(source, "2026-11-20", "2026-11-21T01:00:05+08:00", "    App A (2小时)")
+    assert mirror.sync(source, local, through).copied == 1
+    assert {path.name for path in reads} == {"2026-11-20.md"}
+    reads.clear()
+
+    for day, force in ((through, True), (date(2026, 11, 27), False)):
+        assert mirror.sync(source, local, day, force=force).copied == 0
+        assert {path.name for path in reads} == {"2026-11-20.md", "2026-11-25.md"}
+        reads.clear()

@@ -1,13 +1,14 @@
 """Shared privacy boundary for classification and report evidence."""
+import json
 from hashlib import sha256
 
-from .intelligence_state import normalize_excluded_apps, title_context
+from .intelligence_state import cloud_exclusions, title_context
 
 
 def privacy_revision(settings):
-    exclusions = normalize_excluded_apps(settings.get('cloud_excluded_apps'))
-    if exclusions:
-        return sha256('\n'.join(exclusions).encode('utf-8')).hexdigest()
+    exclusions = cloud_exclusions(settings)
+    if any(exclusions.values()):
+        return sha256(json.dumps(exclusions, sort_keys=True).encode('utf-8')).hexdigest()
     # Keep the original empty-policy digest so existing non-excluded cache stays valid.
     return '7b75d8ad681b2ac055618656fbc721b8a8c03f750c00800935e21e12358cfb72'
 
@@ -33,7 +34,7 @@ def classification_payload(rows, settings):
 
 def report_facts(facts, settings):
     result = []
-    excluded_apps = set(normalize_excluded_apps(settings.get('cloud_excluded_apps')))
+    excluded_apps = set(cloud_exclusions(settings)['cloud_excluded_apps'])
     for fact in facts:
         if str(fact.get('app') or '').strip().casefold() in excluded_apps:
             continue

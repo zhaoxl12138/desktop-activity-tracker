@@ -87,7 +87,7 @@ _DEFAULT_CATEGORIES = {
             "msaccess.exe", "onenote.exe", "visio.exe",
             "wps.exe", "wpspdf.exe", "wpp.exe", "et.exe",
         ],
-        "title_keywords": [],
+        "title_keywords": ["BOSS直聘", "zhipin.com"],
     },
     "reading": {
         "display_name": "阅读学习",
@@ -123,7 +123,7 @@ _DEFAULT_CATEGORIES = {
     "creative": {
         "display_name": "创作工具",
         "active_rule": "interactive_required",
-        "process_names": ["JianyingPro.exe"],
+        "process_names": ["JianyingPro.exe", "obs64.exe"],
         "title_keywords": [],
     },
     "social": {

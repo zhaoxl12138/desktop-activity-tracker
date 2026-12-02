@@ -113,8 +113,12 @@ class TrayManager:
         btn_open.clicked.connect(lambda: (popup.close(), self._open_window()))
         layout.addWidget(btn_open)
 
-        paused = self.main_window and self.main_window.worker.is_paused()
-        btn_pause = QPushButton("继续记录" if paused else "暂停记录")
+        worker = self.main_window.worker if self.main_window else None
+        if worker and getattr(worker, "pause_save_pending", False):
+            pause_label = "重试保存暂停"
+        else:
+            pause_label = "继续记录" if worker and worker.is_paused() else "暂停记录"
+        btn_pause = QPushButton(pause_label)
         btn_pause.setCursor(Qt.PointingHandCursor)
         btn_pause.clicked.connect(lambda: (popup.close(), self._toggle_pause()))
         layout.addWidget(btn_pause)

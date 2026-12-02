@@ -38,6 +38,39 @@ def test_recording_pause_survives_worker_restart(tmp_path, monkeypatch):
     assert not restarted.is_paused() and not preference.is_paused()
 
 
+def test_gui_retries_failed_pause_save_without_resuming(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from daylens.gui.main_window import MainWindow, QMessageBox
+
+    preference = RecordingPreference(tmp_path / "recording-preference.json")
+    worker = worker_module.RecordingWorker(
+        "config.yaml", str(tmp_path / "usage.db"), {}, recording_preference=preference,
+    )
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[-1]))
+    window = SimpleNamespace(
+        worker=worker, _update_pause_button=lambda: None, _show_recording_health=lambda _health: None
+    )
+
+    with monkeypatch.context() as patch:
+        def fail_to_save(_paused):
+            raise OSError("unwritable")
+
+        patch.setattr(preference, "save", fail_to_save)
+        MainWindow._toggle_pause(window)
+        assert worker.is_paused() and worker.pause_save_pending
+        assert not preference.is_paused()
+        assert "重启" in warnings[0]
+
+    MainWindow._toggle_pause(window)
+    assert worker.is_paused() and not worker.pause_save_pending
+    restarted = worker_module.RecordingWorker(
+        "config.yaml", str(tmp_path / "usage.db"), {}, recording_preference=preference,
+    )
+    assert restarted.is_paused()
+
+
 class TrackerStub:
     def __init__(self):
         self.idle_threshold = 60
@@ -394,6 +427,40 @@ def test_resume_starts_a_fresh_cadence_without_immediate_catch_up(monkeypatch):
     assert sleeps == [1000, 940]
 
 
+def test_quick_resume_waits_for_the_pause_boundary(monkeypatch):
+    store = FakeStore()
+    _patch_run_dependencies(monkeypatch, store)
+    events = []
+
+    class RetryTracker:
+        current_session = None
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def finish_current(self, reason):
+            events.append(reason)
+            return events.count("paused") >= 3
+
+        def tick(self, _idle, _foreground):
+            events.append("sample")
+
+    monkeypatch.setattr(worker_module, "SessionTracker", RetryTracker)
+    worker = worker_module.RecordingWorker("config.yaml", "usage.db", {})
+    worker.pause()
+
+    def sleep(_milliseconds):
+        if events == ["paused"]:
+            worker.resume()
+        if "sample" in events:
+            worker.stop()
+
+    worker._sleep_check = sleep
+    worker.run()
+
+    assert events == ["paused", "paused", "paused", "sample"]
+
+
 def test_worker_control_state_uses_threading_events():
     worker = worker_module.RecordingWorker("config.yaml", "usage.db", {})
     event_type = type(threading.Event())
@@ -741,7 +808,7 @@ def test_run_retries_failed_final_session_and_cleans_up(monkeypatch):
     worker = worker_module.RecordingWorker(
         "config.yaml",
         "usage.db",
-        {"tracker": {"persistence_shutdown_retry_attempts": 3}},
+        {"tracker": {"min_session_seconds": 1, "persistence_shutdown_retry_attempts": 3}},
     )
     health_updates = []
     errors = []
@@ -774,7 +841,7 @@ def test_run_reports_fatal_when_shutdown_recovery_spool_fails(
     worker = worker_module.RecordingWorker(
         "config.yaml",
         "usage.db",
-        {"tracker": {"persistence_shutdown_retry_attempts": 2}},
+        {"tracker": {"min_session_seconds": 1, "persistence_shutdown_retry_attempts": 2}},
         recovery_path=tmp_path / "recovery.json",
     )
     monkeypatch.setattr(
@@ -809,7 +876,7 @@ def test_persistent_worker_failure_spools_tail_and_reports_recovery(
     worker = worker_module.RecordingWorker(
         "config.yaml",
         "usage.db",
-        {"tracker": {"persistence_shutdown_retry_attempts": 2}},
+        {"tracker": {"min_session_seconds": 1, "persistence_shutdown_retry_attempts": 2}},
         recovery_path=recovery_path,
     )
     worker._sleep_check = lambda _ms: worker.stop()
@@ -1317,6 +1384,31 @@ def test_cleanup_tail_persist_uses_remaining_global_deadline(tmp_path):
 
     assert worker._store.timeouts[0] is not None
     assert worker._store.timeouts[0] <= 2_000
+
+
+@pytest.mark.parametrize(("minimum", "expected"), [(1, ["tail"]), (2, [])])
+def test_cleanup_spool_uses_minimum_session_threshold_when_deadline_expires(
+    tmp_path, monkeypatch, minimum, expected,
+):
+    worker = worker_module.RecordingWorker(
+        "config.yaml", str(tmp_path / "usage.db"), {},
+        recovery_path=tmp_path / "recovery.json",
+    )
+    worker._store = FakeStore()
+    tracker = SessionTracker(
+        config={"tracker": {"min_session_seconds": minimum}},
+        classifier=StaticClassifier(),
+        on_session_end=worker._persist_or_queue,
+    )
+    tracker._current = _session("tail")
+    worker._tracker = tracker
+    monkeypatch.setattr(worker, "_remaining_shutdown_ms", lambda *_args: 0)
+
+    worker._cleanup()
+
+    assert worker._store.attempts == []
+    assert [row.session_id for row in worker._recovery_spool.load_sessions()] == expected
+    assert worker.health.shutdown_safe is True
 
 
 def test_live_queue_full_remains_recoverable_after_outer_run_catch(

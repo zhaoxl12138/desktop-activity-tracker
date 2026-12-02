@@ -1,18 +1,25 @@
-"""Run the Daylog-managed iPhone Screen Time receiver on Windows."""
+"""Check or start the separately installed local Daylog receiver."""
 
 from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
-import subprocess
+import socket
 import sys
+
+import psutil
+
+
+_RECEIVER_TASK = "DayLens Daylog iPhone Receiver"
 
 
 @dataclass(frozen=True)
 class ReceiverStatus:
     state: str
-    url: str
-    interface: str
+    url: str = ""
+    interface: str = ""
 
 
 def pairing_key_path() -> Path | None:
@@ -22,44 +29,58 @@ def pairing_key_path() -> Path | None:
     return None
 
 
-def manage_receiver(manager: Path, action: str) -> ReceiverStatus:
+def _receiver_health(address: str, port: int) -> bool:
+    connection = HTTPConnection(address, port, timeout=1)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(4096))
+        return isinstance(data, dict) and data.get("service") == "daylog-screen-time" and data.get("status") == "ok"
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+
+def receiver_status(port: int = 8765) -> ReceiverStatus:
+    listeners = {
+        item.laddr.ip for item in psutil.net_connections(kind="tcp4")
+        if item.status == psutil.CONN_LISTEN and item.laddr and item.laddr.port == port
+    }
+    if not listeners:
+        return ReceiverStatus("Stopped")
+    for interface, addresses in psutil.net_if_addrs().items():
+        for endpoint in addresses:
+            if endpoint.family != socket.AF_INET:
+                continue
+            address = IPv4Address(endpoint.address)
+            if address.is_loopback or address.is_link_local or address.is_unspecified:
+                continue
+            if (str(address) in listeners or "0.0.0.0" in listeners) and _receiver_health(str(address), port):
+                return ReceiverStatus("Running", f"http://{address}:{port}", interface)
+    return ReceiverStatus("PortInUse")
+
+
+def start_registered_receiver() -> ReceiverStatus:
+    """Request the fixed, separately registered Windows task."""
     if sys.platform != "win32":
         raise RuntimeError("接收端管理仅在 Windows 上可用。")
-    if action not in {"Start", "Status"}:
-        raise ValueError(f"Unsupported receiver action: {action}")
-    if not manager.is_file():
-        raise RuntimeError("找不到 Daylog 的接收端管理脚本，请先同步最新版 Daylog。")
+    import pythoncom
+    import pywintypes
+    from win32com.client import Dispatch
 
-    powershell = (
-        Path(os.environ.get("SystemRoot", r"C:\Windows"))
-        / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    )
-    command = (
-        '$ErrorActionPreference = "Stop"; '
-        '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); '
-        '& $env:DAYLENS_PHONE_MANAGER -Action $env:DAYLENS_PHONE_ACTION | ConvertTo-Json -Compress'
-    )
+    pythoncom.CoInitialize()
     try:
-        result = subprocess.run(
-            [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
-             "-Command", command],
-            cwd=manager.parent,
-            env={**os.environ, "DAYLENS_PHONE_MANAGER": str(manager), "DAYLENS_PHONE_ACTION": action},
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=50 if action == "Start" else 12,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("等待接收端响应超时，请检查局域网后刷新状态。") from error
-    except OSError as error:
-        raise RuntimeError(f"无法运行接收端管理脚本。{error}") from error
-    if result.returncode:
-        detail = next((line.strip() for line in result.stderr.splitlines() if line.strip()), "")
-        raise RuntimeError(f"接收端管理脚本执行失败。{detail}")
-    try:
-        status = json.loads(result.stdout)
-        return ReceiverStatus(status["State"], status["URL"], status["Interface"])
-    except (ValueError, KeyError, TypeError) as error:
-        raise RuntimeError("无法读取接收端状态，请确认 Daylog 管理脚本版本。") from error
+        scheduler = Dispatch("Schedule.Service")
+        scheduler.Connect()
+        receiver = scheduler.GetFolder("\\").GetTask(_RECEIVER_TASK)
+        if not receiver.Enabled:
+            raise RuntimeError("接收端任务尚未启用，请查看部署说明。")
+        receiver.Run("")
+    except pywintypes.com_error as error:
+        raise RuntimeError("无法启动已注册接收端，请查看部署说明和 Windows 任务计划程序。") from error
+    finally:
+        pythoncom.CoUninitialize()
+    return ReceiverStatus("Starting")

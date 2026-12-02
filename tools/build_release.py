@@ -3,12 +3,13 @@ from __future__ import annotations
 import os
 import json
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+import platform
 from datetime import datetime
+from hashlib import sha256
+from importlib import metadata
 from pathlib import Path
 
 
@@ -50,6 +51,9 @@ def _validate_dist_runtime() -> None:
             "Contaminated Windows runtime DLLs in bundle: "
             + ", ".join(contaminated)
         )
+    config_dir = internal / "config"
+    if sorted(path.name for path in config_dir.iterdir()) != ["config.example.yaml"]:
+        raise RuntimeError("Release bundle contains an unexpected configuration file.")
 
 
 def _running_daylens_pids():
@@ -70,7 +74,8 @@ def _active_runtime_paths():
 
 def _read_runtime_state(paths):
     try:
-        return json.loads((paths.logs_dir / 'runtime-state.json').read_text(encoding='utf-8'))
+        value = json.loads((paths.logs_dir / 'runtime-state.json').read_text(encoding='utf-8'))
+        return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -144,28 +149,10 @@ def _publish_staging(previous=None) -> None:
 
 
 def _backup_runtime(paths, suffix):
-    from daylens import get_data_dir
-    from daylens.services.recording_preference import RECORDING_PREFERENCE_FILE
+    from daylens.runtime import resolve_config_path
+    from daylens.services.backup_service import create_backup
 
-    backup = paths.database.parent / 'backups' / ('before-update-' + suffix)
-    backup.mkdir(parents=True)
-    if paths.database.is_file():
-        with closing(sqlite3.connect(paths.database.as_uri() + '?mode=ro', uri=True)) as source:
-            with closing(sqlite3.connect(backup / 'usage.db')) as destination:
-                source.backup(destination)
-    for path in (paths.recovery_file, paths.reports_dir, paths.phone_archive,
-                 paths.intelligence_dir, paths.database.parent / 'user_config.yaml',
-                 Path(get_data_dir()) / RECORDING_PREFERENCE_FILE,
-                 ROOT / 'data' / 'user_config.yaml', ROOT / 'config' / 'config.yaml'):
-        if not path.exists():
-            continue
-        destination = backup / path.name
-        if destination.exists():
-            continue
-        if path.is_dir():
-            shutil.copytree(path, destination)
-        else:
-            shutil.copy2(path, destination)
+    return create_backup(paths, resolve_config_path(), before_update=suffix)
 
 
 def _start_release():
@@ -195,13 +182,13 @@ def _deploy_staging():
             raise RuntimeError(f'更新目录无效: {path}')
     running = bool(_running_daylens_pids())
     paths = _active_runtime_paths() if running else None
-    if paths is not None:
-        _backup_runtime(paths, suffix)
-        _stop_running_gracefully(paths)
     try:
+        if paths is not None:
+            _stop_running_gracefully(paths)
+            _backup_runtime(paths, suffix)
         _publish_staging(previous)
     except Exception:
-        if running and RELEASE_EXE.exists():
+        if running and RELEASE_EXE.exists() and not _running_daylens_pids():
             _start_release()
         raise
     if not running:
@@ -211,13 +198,53 @@ def _deploy_staging():
         if not _wait_for_recording(paths, candidate):
             raise RuntimeError('新版未确认采样成功')
     except Exception:
-        if _running_daylens_pids():
-            _stop_running_gracefully(paths)
         failed = RELEASE_STAGING_DIR.with_name('release_failed-' + suffix)
-        os.replace(RELEASE_DIR, failed)
-        os.replace(previous, RELEASE_DIR)
-        _start_release()
+        try:
+            _restore_previous_release(previous, failed, paths)
+        except Exception as rollback_error:
+            if not previous.exists():
+                raise RuntimeError('旧程序目录已恢复，但自动启动失败，请手动启动 DayLens。') from rollback_error
+            raise RuntimeError(
+                f'新版未达到就绪状态，自动回滚中断。旧程序保留在 {previous}。'
+                f'安全退出新版后，可执行 tools/build_release.py --recover {previous.name} 恢复。'
+            ) from rollback_error
         raise
+
+
+def _restore_previous_release(previous, failed, paths):
+    if _running_daylens_pids():
+        try:
+            _stop_running_gracefully(paths if paths is not None else _active_runtime_paths())
+        except (OSError, RuntimeError):
+            # A candidate that exited while the request was in flight no
+            # longer holds the directory. Otherwise leave it and the backup intact.
+            if _running_daylens_pids():
+                raise
+    if RELEASE_DIR.exists():
+        if failed.exists():
+            raise FileExistsError(failed)
+        os.replace(RELEASE_DIR, failed)
+    os.replace(previous, RELEASE_DIR)
+    _start_release()
+
+
+def recover_release(previous_name: str) -> None:
+    prefix = RELEASE_PREVIOUS_DIR.name + '-'
+    suffix = previous_name.removeprefix(prefix)
+    try:
+        parsed = datetime.strptime(suffix, '%Y%m%d-%H%M%S-%f')
+    except ValueError:
+        raise ValueError('请选择自动更新保留的旧程序目录名。') from None
+    if previous_name != prefix + parsed.strftime('%Y%m%d-%H%M%S-%f'):
+        raise ValueError('请选择自动更新保留的旧程序目录名。')
+    previous = ROOT / previous_name
+    if previous.resolve() != previous.absolute() or not (previous / RELEASE_EXE.name).is_file():
+        raise FileNotFoundError(previous)
+    if RELEASE_DIR.resolve() != RELEASE_DIR.absolute():
+        raise ValueError(f'更新目录无效: {RELEASE_DIR}')
+    paths = _active_runtime_paths() if _running_daylens_pids() else None
+    failed = ROOT / ('release_failed-' + suffix)
+    _restore_previous_release(previous, failed, paths)
 
 
 def _copy_dist_to_staging() -> None:
@@ -230,21 +257,105 @@ def _copy_dist_to_staging() -> None:
             shutil.copy2(item, target)
 
 
+def _locked_release_inputs() -> dict:
+    if sys.platform != "win32" or sys.version_info[:2] != (3, 12) or platform.machine().casefold() != "amd64":
+        raise RuntimeError("正式发布需要使用 Windows x64 的 Python 3.12 环境。")
+    inputs = {}
+    lock = ROOT / "requirements-release-win312.txt"
+    for line in lock.read_text(encoding="utf-8").splitlines():
+        if not line or line.startswith("#"):
+            continue
+        requirement, wheel_hash = line.split(" --hash=sha256:", 1)
+        name, version = requirement.split("==", 1)
+        try:
+            distribution = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            raise RuntimeError(f"发布环境缺少 {requirement}，请从锁文件安装。") from None
+        if distribution.version != version:
+            raise RuntimeError(f"发布环境需要 {requirement}，当前版本为 {distribution.version}。")
+        inputs[name] = (distribution, wheel_hash)
+    return inputs
+
+
+def _write_release_inventory(staging: Path, inputs: dict, origin_file: Path) -> None:
+    """Record measured PyInstaller inputs and checksum the staged files."""
+    import sqlite3
+    import ssl
+    import tomllib
+    from PySide6.QtCore import qVersion
+
+    origins = {Path(path).resolve() for path in json.loads(origin_file.read_text(encoding="utf-8"))}
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    packages = []
+    components = []
+    for name, (distribution, wheel_hash) in inputs.items():
+        licenses = []
+        bundled = False
+        for entry in distribution.files or ():
+            source = Path(distribution.locate_file(entry)).resolve()
+            bundled = bundled or source in origins
+            if (not entry.parts or entry.is_absolute() or ".." in entry.parts
+                    or not entry.parts[0].casefold().endswith(".dist-info")):
+                continue
+            if "licenses" not in entry.parts and not entry.name.casefold().startswith(("license", "copying", "notice")):
+                continue
+            if not source.is_file():
+                continue
+            relative = Path("licenses") / name / Path(*entry.parts[1:])
+            destination = staging / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+            licenses.append(relative.as_posix())
+        packages.append({
+            "name": name, "version": distribution.version, "license_files": sorted(licenses),
+            "license_expression": distribution.metadata.get("License-Expression"),
+            "locked_wheel_sha256": wheel_hash, "present_in_analysis": bundled,
+        })
+        if bundled:
+            pypi_name = name.casefold().replace("_", "-")
+            components.append({
+                "type": "library", "name": name, "version": distribution.version,
+                "purl": f"pkg:pypi/{pypi_name}@{distribution.version}",
+            })
+    components.extend((
+        {"type": "framework", "name": "CPython", "version": platform.python_version()},
+        {"type": "library", "name": "Qt", "version": qVersion()},
+        {"type": "library", "name": "SQLite", "version": sqlite3.sqlite_version},
+        {"type": "library", "name": "OpenSSL", "version": ssl.OPENSSL_VERSION.split()[1]},
+    ))
+    (staging / "bom.cdx.json").write_text(json.dumps({
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"component": {"type": "application", "name": "DayLens", "version": version}},
+        "components": components,
+    }, indent=2) + "\n", encoding="utf-8")
+    checksums = {}
+    for path in sorted(staging.rglob("*")):
+        if path.is_file():
+            digest = sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            checksums[path.relative_to(staging).as_posix()] = digest.hexdigest()
+    (staging / "release-inventory.json").write_text(json.dumps({
+        "version": 1, "python": sys.version.split()[0], "build_inputs": packages,
+        "files_sha256": checksums,
+    }, indent=2) + "\n", encoding="utf-8")
+
+
 def _reset_directory(path: Path) -> None:
-    if path.exists():
-        for _ in range(5):
-            time.sleep(0.5)
-            try:
-                shutil.rmtree(path)
-                break
-            except OSError:
-                time.sleep(0.5)
-    path.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve() != ROOT.resolve() or path.resolve() != path.absolute():
+        raise ValueError(f"Invalid build directory: {path}")
+    _remove_directory(path, required=True)
+    path.mkdir()
 
 
 def build_release(*, publish: bool = True) -> None:
+    inputs = _locked_release_inputs()
     _reset_directory(BUILD_TEMP_DIR)
     _reset_directory(DIST_DIR)
+    origin_file = BUILD_TEMP_DIR / "component-origins.json"
+    environment = _sanitized_build_environment()
+    environment["DAYLENS_BUILD_ORIGINS"] = str(origin_file)
 
     subprocess.run(
         [
@@ -260,7 +371,7 @@ def build_release(*, publish: bool = True) -> None:
         ],
         cwd=ROOT,
         check=True,
-        env=_sanitized_build_environment(),
+        env=environment,
     )
 
     if not DIST_APP_DIR.exists():
@@ -272,6 +383,7 @@ def build_release(*, publish: bool = True) -> None:
     _validate_dist_runtime()
 
     _copy_dist_to_staging()
+    _write_release_inventory(RELEASE_STAGING_DIR, inputs, origin_file)
     staging_exe = RELEASE_STAGING_DIR / "DayLens.exe"
     _smoke_test(staging_exe)
     if not publish:
@@ -308,7 +420,13 @@ def _create_desktop_shortcut(exe_path: str) -> None:
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument('--stage-only', action='store_true',
-                        help='Build and validate without stopping or replacing the running release')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--stage-only', action='store_true',
+                      help='Build and validate without stopping or replacing the running release')
+    mode.add_argument('--recover', metavar='PREVIOUS_DIRECTORY',
+                      help='Recover an earlier installation from an interrupted update')
     args = parser.parse_args()
-    build_release(publish=not args.stage_only)
+    if args.recover:
+        recover_release(args.recover)
+    else:
+        build_release(publish=not args.stage_only)

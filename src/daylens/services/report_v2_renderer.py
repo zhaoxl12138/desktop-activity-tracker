@@ -7,6 +7,7 @@ import json
 import re
 
 from ..utils import fmt_seconds, normalize_category_display_name, parse_nonnegative_int
+from .report_v2_service import _aggregate_report_categories
 
 
 def text(value) -> str:
@@ -41,8 +42,6 @@ def known_attention(summary, field):
 
 
 def render_report(model: dict) -> str:
-    from ..exporter import _aggregate_report_categories
-
     kind = model["kind"]
     label = {"daily": "今日复盘", "weekly": "本周复盘", "monthly": "本月复盘"}[kind]
     dates = model["dates"]
@@ -55,6 +54,7 @@ def render_report(model: dict) -> str:
         "goal_revision": model["goals"]["revision"],
         "goal_dates": model["observed_dates"],
         "goal_fingerprint": model["goals"].get("plan_fingerprint"),
+        "goal_assignment_fingerprint": model["goals"].get("assignment_fingerprint"),
     }
     lines = [
         f"# DayLens · {label}",

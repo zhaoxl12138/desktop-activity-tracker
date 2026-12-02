@@ -1,6 +1,5 @@
 from datetime import date
 from pathlib import Path
-import sqlite3
 
 from daylens import database, exporter
 from daylens.services.daily_goal_service import GoalStore
@@ -49,36 +48,32 @@ def test_generated_weekly_report_adds_goal_section_even_without_sessions(tmp_pat
     assert "完成笔记" in content and "用户确认" in content
 
 
-def test_optional_weekly_goals_degrade_on_query_failure(tmp_path, monkeypatch):
+def test_optional_weekly_goals_degrade_when_plan_state_is_unreadable(tmp_path):
     db_path = tmp_path / "usage.db"
     database.init_db(str(db_path)).close()
-    GoalStore(tmp_path / "intelligence").save_day(
-        "2026-10-22", [_time_goal()], expected_revision=0)
-
-    def fail(*_args):
-        raise sqlite3.OperationalError("database locked")
-
-    monkeypatch.setattr(database, "query_sessions_for_dates", fail)
-    dates = [date.fromisocalendar(2026, 43, weekday).isoformat()
-             for weekday in range(1, 8)]
-    assert "目标数据暂不可读" in "\n".join(exporter._weekly_goal_lines(str(db_path), dates))
+    store = GoalStore(tmp_path / "intelligence")
+    store.path.parent.mkdir(parents=True)
+    store.path.write_text("{", encoding="utf-8")
+    path = exporter.export_weekly_report(str(db_path), 2026, 43, tmp_path / "reports")
+    assert "目标数据暂不可读" in Path(path).read_text(encoding="utf-8")
 
 
-def test_weekly_goal_table_shows_difference(tmp_path, monkeypatch):
+def test_weekly_goal_table_shows_difference(tmp_path):
     db_path = tmp_path / "usage.db"
-    database.init_db(str(db_path)).close()
+    conn = database.init_db(str(db_path))
+    conn.execute("""
+        INSERT INTO activity_sessions (
+            session_id, date, start_time, end_time, category_key, process_name, normalized_title,
+            duration_seconds, effective_seconds, engaged_seconds, passive_seconds, idle_seconds,
+            metric_version, classification_version
+        ) VALUES ('s1', '2026-10-22', '2026-10-22 09:00:00', '2026-10-22 09:01:00',
+                  'coding', 'code.exe', 'Camera', 60, 60, 60, 0, 0, 'attention-v1', 'rules-test')
+    """)
+    conn.commit()
+    conn.close()
     GoalStore(tmp_path / "intelligence").save_day(
         "2026-10-22", [_time_goal()], expected_revision=0)
-    row = {"session_id": "s1", "date": "2026-10-22",
-           "start_time": "2026-10-22 09:00:00", "end_time": "2026-10-22 09:01:00",
-           "category_key": "coding", "process_name": "code.exe",
-           "normalized_title": "Camera", "duration_seconds": 60,
-           "effective_seconds": 60, "engaged_seconds": 60,
-           "passive_seconds": 0, "idle_seconds": 0,
-           "metric_version": "attention-v1", "classification_version": "v1"}
-    monkeypatch.setattr(database, "query_sessions_for_dates", lambda *_args: [row])
-    dates = [date.fromisocalendar(2026, 43, weekday).isoformat()
-             for weekday in range(1, 8)]
-    lines = exporter._weekly_goal_lines(str(db_path), dates)
-    assert "偏差" in "\n".join(lines)
-    assert "少 1时29分" in "\n".join(lines)
+    report = Path(exporter.export_weekly_report(str(db_path), 2026, 43, tmp_path / "reports"))
+    content = report.read_text(encoding="utf-8")
+    assert "偏差" in content
+    assert "少 1时29分" in content

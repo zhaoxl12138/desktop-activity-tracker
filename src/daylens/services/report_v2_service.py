@@ -9,11 +9,61 @@ import json
 from pathlib import Path
 import sqlite3
 
-from ..app_paths import AppPaths
 from ..repositories import stats_repository as stats
-from ..utils import ENTERTAINMENT_CATEGORY_KEYS
-from .daily_goal_service import GoalStore, build_period_review
+from ..utils import (
+    BROWSER_CATEGORY_KEYS, ENTERTAINMENT_CATEGORY_KEYS, TOOLS_CATEGORY_KEYS,
+    WORK_CATEGORY_KEYS, normalize_category_display_name,
+)
+from .daily_goal_service import build_period_review
+from .report_goal_evidence import (
+    goal_assignment_fingerprint, goal_plan_fingerprint, load_report_goal_inputs,
+)
 from .trusted_metrics_service import assess_range, compare_ranges
+
+
+def _report_category_group(
+    category_key: str,
+    category_name: str = "",
+) -> tuple[str, str]:
+    key = str(category_key or "")
+    if key in WORK_CATEGORY_KEYS:
+        return "work", "工作学习"
+    if key in ENTERTAINMENT_CATEGORY_KEYS:
+        return "entertainment", "娱乐休闲"
+    if key == "social":
+        return "social", "社交通讯"
+    if key in BROWSER_CATEGORY_KEYS:
+        return "browser", "浏览器"
+    if key in TOOLS_CATEGORY_KEYS:
+        return "tools", "系统工具"
+    return key or "other", normalize_category_display_name(key, category_name or "其他")
+
+
+def _aggregate_report_categories(rows: list[dict]) -> list[dict]:
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        group_key, label = _report_category_group(
+            row.get("category_key", ""),
+            row.get("category_name", ""),
+        )
+        group = grouped.setdefault(
+            group_key,
+            {
+                "category_key": group_key,
+                "category_name": label,
+                "effective_seconds": 0,
+                "source_keys": [],
+            },
+        )
+        group["effective_seconds"] += int(row.get("effective_seconds", 0) or 0)
+        source_key = str(row.get("category_key", "") or "")
+        if source_key and source_key not in group["source_keys"]:
+            group["source_keys"].append(source_key)
+    return sorted(
+        grouped.values(),
+        key=lambda row: int(row["effective_seconds"]),
+        reverse=True,
+    )
 
 
 def comparison_dates(
@@ -44,38 +94,18 @@ def comparison_dates(
 
 
 def _goals(db_path: str, dates: list[str], rows: list[dict]) -> dict:
-    store = GoalStore(AppPaths.from_database(db_path).intelligence_dir)
     try:
-        for _attempt in range(2):
-            state = store.load()
-            has_tasks = any(
-                g.get("target_kind") == "task"
-                for day in dates
-                for g in state["days"].get(day, [])
-            )
-            assignments = {}
-            if has_tasks:
-                from .task_decision_service import TaskDecisionStore
-
-                assignments = TaskDecisionStore(store.directory).load()["assignments"]
-            result = build_period_review(dates, state, rows, assignments)
-            if state["revision"] == store.load()["revision"]:
-                return dict(
-                    result,
-                    status="ready",
-                    revision=state["revision"],
-                    plan_fingerprint=goal_plan_fingerprint(state, dates),
-                )
+        state, assignments, _ = load_report_goal_inputs(db_path, dates)
+        return dict(
+            build_period_review(dates, state, rows, assignments),
+            status="ready",
+            revision=state["revision"],
+            plan_fingerprint=goal_plan_fingerprint(state, dates),
+            assignment_fingerprint=goal_assignment_fingerprint(assignments),
+        )
     except (OSError, RuntimeError, ValueError, KeyError):
         pass
     return {"status": "unavailable", "revision": None, "rows": [], "goal_count": 0}
-
-
-def goal_plan_fingerprint(state, dates):
-    selected = {day: state["days"].get(day, []) for day in dates}
-    return hashlib.sha256(
-        json.dumps(selected, ensure_ascii=True, sort_keys=True).encode()
-    ).hexdigest()
 
 
 def _half_hours(rows: list[dict]) -> list[dict]:

@@ -7,10 +7,12 @@ import signal
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from .. import database, exporter, reporter
 from ..activity_detector import get_idle_seconds
 from ..classifier import Classifier
+from ..measurement import FixedSamplingCadence
 from ..session_tracker import SessionTracker
 from .session_recovery_service import SessionRecoverySpool
 from .session_runtime_service import SessionRuntimeStore
@@ -64,6 +66,7 @@ def handle_start(config: dict, config_path: str) -> None:
         on_session_end=store.persist_session,
         on_flush=store.persist_session,
         on_session_rewrite=store.rewrite_session,
+        account_elapsed_time=True,
     )
 
     print("DayLens v1.5.5")
@@ -84,6 +87,7 @@ def handle_start(config: dict, config_path: str) -> None:
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
 
+    sampling_cadence = FixedSamplingCadence(time.monotonic)
     while running:
         try:
             idle_sec = get_idle_seconds()
@@ -101,7 +105,8 @@ def handle_start(config: dict, config_path: str) -> None:
                 last_error = err_msg
                 print(f"[ERROR] {datetime.now().strftime('%H:%M:%S')} {err_msg}", file=sys.stderr)
         finally:
-            time.sleep(sample_interval)
+            if running:
+                time.sleep(sampling_cadence.next_sleep_seconds(sample_interval))
 
     shutdown_error = None
     unresolved_tail = getattr(tracker, "current_session", None)
@@ -128,7 +133,7 @@ def handle_start(config: dict, config_path: str) -> None:
     else:
         current_tail = getattr(tracker, "current_session", None)
         if current_tail is not None:
-            unresolved_tail = current_tail
+            unresolved_tail = getattr(tracker, "recovery_tail", current_tail)
         pending_snapshot = getattr(tracker, "pending_rewrite_sessions", None)
         pending_rewrites = (
             tuple(pending_snapshot()) if callable(pending_snapshot) else ()
@@ -259,6 +264,8 @@ def _migrate_existing_db(db_path: str) -> None:
 
 
 def _maybe_sync_obsidian(config: dict, filepath: str) -> None:
+    if "finals-to-review" in Path(filepath).parts:
+        return
     obsidian_path = config.get("obsidian_output_path", "").strip()
     if obsidian_path:
         dest = exporter.sync_to_obsidian(filepath, obsidian_path)

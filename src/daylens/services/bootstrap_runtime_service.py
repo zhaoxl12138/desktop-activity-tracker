@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 import time
+from datetime import date
 
 from .. import database
 from .data_quality_service import inspect_data_quality
@@ -62,6 +63,7 @@ def prepare_runtime_config(config: dict) -> tuple[dict, str]:
         )
         quality = inspect_data_quality(
             db_path,
+            date_str=date.today().isoformat(),
             sample_interval_seconds=sample_interval,
         )
         if quality["issue_count"]:

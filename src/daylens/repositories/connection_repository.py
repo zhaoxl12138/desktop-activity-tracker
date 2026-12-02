@@ -109,6 +109,9 @@ CREATE INDEX IF NOT EXISTS idx_activity_category ON activity_logs(category_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_date ON activity_sessions(date);
 CREATE INDEX IF NOT EXISTS idx_sessions_category ON activity_sessions(category_key);
 CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON activity_sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_start_time ON activity_sessions(start_time);
+CREATE INDEX IF NOT EXISTS idx_sessions_spanning_end ON activity_sessions(end_time)
+WHERE substr(start_time, 1, 10) <> substr(end_time, 1, 10);
 
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -118,6 +121,11 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS activity_day_revisions (
+    date TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS custom_rules (
@@ -278,6 +286,7 @@ def init_db(db_path: str, *, busy_timeout_ms: int = 5000):
         conn.executescript(SCHEMA)
         _run_migrations(conn)
         _ensure_runtime_indexes(conn)
+        _ensure_activity_revision_triggers(conn)
         conn.commit()
         conn._commit_count = 0
         return conn
@@ -399,6 +408,8 @@ def _ensure_runtime_indexes(conn) -> None:
         "WHERE engaged_seconds > 0 AND category_key IN "
         "('ai_tools','coding','creative','office','reading')"
     )
+
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_sessions_valid_engaged_work_date_v2 "
         "ON activity_sessions(date DESC) "
@@ -413,6 +424,41 @@ def _ensure_runtime_indexes(conn) -> None:
         "AND typeof(idle_seconds) = 'integer' AND idle_seconds >= 0 "
         "AND duration_seconds = engaged_seconds + passive_seconds + idle_seconds "
         "AND effective_seconds = engaged_seconds + passive_seconds"
+    )
+
+
+def _ensure_activity_revision_triggers(conn) -> None:
+    # The affected date changes in the same transaction as the activity row.
+    bump = (
+        "INSERT INTO activity_day_revisions(date, revision)"
+        " VALUES ({row}.date, 1)"
+        " ON CONFLICT(date) DO UPDATE SET revision = revision + 1;"
+    )
+    for table in ("activity_sessions", "activity_logs"):
+        for event, row in (("insert", "NEW"), ("update", "NEW"), ("delete", "OLD")):
+            conn.execute(
+                f"CREATE TRIGGER IF NOT EXISTS dl_{table}_{event}_revision "
+                f"AFTER {event} ON {table} WHEN {row}.date IS NOT NULL "
+                f"BEGIN {bump.format(row=row)} END"
+            )
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS dl_{table}_move_revision "
+            f"AFTER UPDATE OF date ON {table} WHEN OLD.date IS NOT NULL AND OLD.date IS NOT NEW.date "
+            f"BEGIN {bump.format(row='OLD')} END"
+        )
+        # SQLite REPLACE skips the DELETE trigger on default direct connections.
+        # The incoming row's prior date still needs invalidation when IDs collide.
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS dl_{table}_replace_revision "
+            f"BEFORE INSERT ON {table} BEGIN "
+            "INSERT INTO activity_day_revisions(date, revision) "
+            f"SELECT date, 1 FROM {table} WHERE id = NEW.id "
+            "AND date IS NOT NULL AND date IS NOT NEW.date "
+            "ON CONFLICT(date) DO UPDATE SET revision = revision + 1; END"
+        )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta(key, value) "
+        "VALUES ('activity_revision_epoch', lower(hex(randomblob(16))))"
     )
 
 

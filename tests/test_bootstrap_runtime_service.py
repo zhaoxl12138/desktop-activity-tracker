@@ -1,3 +1,5 @@
+from datetime import date
+
 from daylens.services import bootstrap_runtime_service
 
 
@@ -175,5 +177,35 @@ def test_prepare_runtime_passes_tracker_sample_interval_to_quality_inspection(
     )
 
     assert inspections == [
-        ("usage.db", {"sample_interval_seconds": 7})
+        ("usage.db", {"date_str": date.today().isoformat(), "sample_interval_seconds": 7})
     ]
+
+
+def test_startup_checks_recent_data_and_manual_diagnostic_can_still_read_all_history(tmp_path, capsys):
+    from datetime import timedelta
+
+    from daylens import database
+
+    path = str(tmp_path / "quality.db")
+    today = date.today()
+    older = (today - timedelta(days=2)).isoformat()
+    conn = database.init_db(path)
+    try:
+        conn.executemany(
+            "INSERT INTO activity_sessions(session_id,start_time,end_time,date) VALUES (?,?,?,?)",
+            [
+                ("history", "invalid", "invalid", older),
+                ("today", f"{today} 09:00:00", f"{today} 09:00:00", today.isoformat()),
+            ],
+        )
+        conn.commit()
+    finally:
+        database.close_db(conn)
+
+    try:
+        bootstrap_runtime_service.prepare_runtime_config({"db_path": path})
+        assert "[DataQuality]" not in capsys.readouterr().err
+        quality = bootstrap_runtime_service.inspect_data_quality(path)
+        assert quality["affected_dates"] == [older]
+    finally:
+        bootstrap_runtime_service.shutdown_runtime_state()

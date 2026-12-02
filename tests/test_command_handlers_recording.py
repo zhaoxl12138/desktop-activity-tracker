@@ -1,4 +1,5 @@
 import signal
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -303,6 +304,7 @@ def test_cli_sampling_sleeps_after_errors_instead_of_hot_loop(monkeypatch):
     signal_handlers = {}
     idle_calls = []
     sleep_calls = []
+    now = [0.0]
 
     class FakeStore:
         def __init__(self, _db_path):
@@ -328,6 +330,7 @@ def test_cli_sampling_sleeps_after_errors_instead_of_hot_loop(monkeypatch):
             return True
 
     def get_idle_seconds():
+        now[0] += 0.25
         idle_calls.append(True)
         if len(idle_calls) == 1:
             raise OSError("sampling failed")
@@ -337,6 +340,7 @@ def test_cli_sampling_sleeps_after_errors_instead_of_hot_loop(monkeypatch):
 
     def sleep(seconds):
         sleep_calls.append(seconds)
+        now[0] += seconds
         if len(sleep_calls) == 2:
             signal_handlers[signal.SIGINT](signal.SIGINT, None)
 
@@ -360,6 +364,7 @@ def test_cli_sampling_sleeps_after_errors_instead_of_hot_loop(monkeypatch):
         lambda sig, handler: signal_handlers.__setitem__(sig, handler),
     )
     monkeypatch.setattr(command_handlers.time, "sleep", sleep)
+    monkeypatch.setattr(command_handlers.time, "monotonic", lambda: now[0])
 
     command_handlers.handle_start(
         {"tracker": {"sample_interval_seconds": 2}},
@@ -367,4 +372,57 @@ def test_cli_sampling_sleeps_after_errors_instead_of_hot_loop(monkeypatch):
     )
 
     assert len(idle_calls) == 2
-    assert sleep_calls == [2, 2]
+    assert sleep_calls == [1.75, 1.75]
+
+
+def test_cli_sustained_sampling_overruns_still_produce_trusted_time(tmp_path, monkeypatch):
+    from daylens import session_tracker
+
+    db_path = str(tmp_path / "usage.db")
+    wall_origin = datetime(2026, 12, 1, 9)
+    elapsed = [0.0]
+    samples = [0]
+    handlers = {}
+
+    class Clock:
+        @staticmethod
+        def now():
+            return wall_origin + timedelta(seconds=elapsed[0])
+
+    class Classifier:
+        classification_version = "rules-0123456789ab"
+
+        def classify(self, _process, _title):
+            return {
+                "category_key": "coding", "category_name": "Coding",
+                "active_rule": "interactive_required",
+            }
+
+    def get_idle_seconds():
+        elapsed[0] += 1.125
+        samples[0] += 1
+        if samples[0] == 3201:
+            handlers[signal.SIGINT](signal.SIGINT, None)
+        return 0
+
+    def sleep(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(session_tracker, "datetime", Clock)
+    monkeypatch.setattr(session_tracker, "_get_cursor_pos", lambda: (samples[0], 0))
+    monkeypatch.setattr(session_tracker, "_get_keyboard_snapshot", lambda: bytes(256))
+    monkeypatch.setattr(command_handlers.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(command_handlers.time, "sleep", sleep)
+    monkeypatch.setattr(command_handlers.signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(command_handlers.database, "get_db_path", lambda _: db_path)
+    monkeypatch.setattr(command_handlers, "Classifier", lambda *_args: Classifier())
+    monkeypatch.setattr(command_handlers, "get_idle_seconds", get_idle_seconds)
+    monkeypatch.setattr(command_handlers, "get_foreground_window_info", lambda: {
+        "process_name": "Code.exe", "window_title": "main.py", "pid": 1,
+    })
+
+    command_handlers.handle_start({"tracker": {"sample_interval_seconds": 1}}, "config.yaml")
+
+    totals = command_handlers.database.query_date_stats(db_path, "2026-12-01")["totals"]
+    assert totals["anomaly_count"] == 0
+    assert totals["engaged_seconds"] == 3601

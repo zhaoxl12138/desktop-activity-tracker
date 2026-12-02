@@ -2,10 +2,25 @@ import json
 from datetime import datetime, timedelta
 
 from daylens.measurement import (
+    FixedSamplingCadence,
     PlaybackEvidence,
     PlaybackState,
     observe_sample_interval,
 )
+
+
+def test_sampling_cadence_accounts_for_processing_time():
+    now = [10.0]
+    cadence = FixedSamplingCadence(lambda: now[0])
+    for _ in range(4_000):
+        now[0] += 0.125
+        now[0] += cadence.next_sleep_seconds(1)
+    assert now[0] == 4_010.0
+
+    now[0] += 10.5
+    assert cadence.next_sleep_seconds(1) == 0
+    now[0] += 0.25
+    assert cadence.next_sleep_seconds(1) == 0.75
 from daylens.services.measurement_shadow_service import MeasurementShadowRecorder
 
 

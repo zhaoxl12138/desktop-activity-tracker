@@ -67,7 +67,20 @@ def test_runtime_validation_rejects_app_local_ucrt(tmp_path, monkeypatch):
         raise AssertionError("app-local UCRT contamination was accepted")
 
 
-def test_deploy_preserves_existing_backups_and_restarts_old_app_on_failed_candidate(tmp_path, monkeypatch):
+def test_runtime_validation_rejects_machine_configuration(tmp_path, monkeypatch):
+    module = _load_build_release_module()
+    config = tmp_path / "_internal" / "config"
+    config.mkdir(parents=True)
+    (config / "config.example.yaml").write_text("db_path: data/usage.db", encoding="utf-8")
+    monkeypatch.setattr(module, "DIST_APP_DIR", tmp_path)
+    module._validate_dist_runtime()
+    (config / "config.yaml").write_text("local-only: true", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unexpected configuration"):
+        module._validate_dist_runtime()
+
+
+@pytest.mark.parametrize("exit_refused", [False, True])
+def test_deploy_preserves_old_release_on_failed_candidate(tmp_path, monkeypatch, exit_refused):
     module = _load_build_release_module()
     live, stage, older = (tmp_path / name for name in ("release", "release_staging", "release_previous"))
     for directory, content in ((live, b"old"), (stage, b"new"), (older, b"older")):
@@ -86,6 +99,8 @@ def test_deploy_preserves_existing_backups_and_restarts_old_app_on_failed_candid
 
     def stop(paths):
         actions.append(("stop", paths))
+        if exit_refused and ("start", b"new") in actions:
+            raise RuntimeError("candidate not safe to stop")
         pids.clear()
 
     def start():
@@ -95,9 +110,18 @@ def test_deploy_preserves_existing_backups_and_restarts_old_app_on_failed_candid
     monkeypatch.setattr(module, "_stop_running_gracefully", stop)
     monkeypatch.setattr(module, "_start_release", start)
     monkeypatch.setattr(module, "_wait_for_recording", lambda *_: False)
-    with pytest.raises(RuntimeError, match="新版未确认采样成功"):
+    message = "自动回滚中断" if exit_refused else "新版未确认采样成功"
+    with pytest.raises(RuntimeError, match=message):
         module._deploy_staging()
-    assert actions == [("backup", "active-data"), ("stop", "active-data"),
-                       ("start", b"new"), ("stop", "active-data"), ("start", b"old")]
+    assert actions[:4] == [("stop", "active-data"), ("backup", "active-data"),
+                           ("start", b"new"), ("stop", "active-data")]
+    if exit_refused:
+        previous, = tmp_path.glob("release_previous-*")
+        assert (previous / "DayLens.exe").read_bytes() == b"old"
+        assert module.RELEASE_EXE.read_bytes() == b"new"
+        pids.clear()
+        module.recover_release(previous.name)
+    assert actions[-1] == ("start", b"old")
+    assert module.RELEASE_EXE.read_bytes() == b"old"
     assert (older / "DayLens.exe").read_bytes() == b"older"
 

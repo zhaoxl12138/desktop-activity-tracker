@@ -263,3 +263,40 @@ def test_audit_failure_does_not_commit_sessions_or_process_rules(tmp_path, monke
     assert _custom_rules(db) == before_rules
     assert load_overrides(tmp_path / "intelligence") == {}
 
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_correction_recovers_journal_according_to_database_commit(tmp_path, monkeypatch, after_commit):
+    from daylens.services import classification_state_service as state
+
+    db = _database(tmp_path)
+    _insert_session(db, "interrupted")
+    before = _session_rows(db)
+    directory = tmp_path / "intelligence"
+    real_write = state._raw_write
+
+    def interrupt(path, value):
+        if after_commit and path.name == "manual_decisions.json":
+            raise OSError("interrupted during JSON replay")
+        real_write(path, value)
+        if not after_commit and path.name == state._JOURNAL:
+            raise OSError("interrupted before database commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "_raw_write", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            apply_classification_correction(
+                db_path=str(db), intelligence_dir=directory,
+                process_name="Probably Stolen.exe", window_title="Probably Stolen",
+                normalized_title="Probably Stolen", category_key="gaming",
+                categories={}, day="2026-10-28", scope="exact",
+            )
+    assert (directory / state._JOURNAL).is_file()
+    decisions = load_overrides(directory)
+    assert not (directory / state._JOURNAL).exists()
+    if after_commit:
+        assert _session_rows(db) != before
+        assert [entry["category"] for entry in decisions.values()] == ["gaming"]
+    else:
+        assert _session_rows(db) == before
+        assert not decisions
+

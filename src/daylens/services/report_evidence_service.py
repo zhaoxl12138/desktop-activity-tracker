@@ -14,6 +14,22 @@ from .classification_semantics import resolve_classification_semantics
 FINGERPRINT_VERSION = "report-evidence-v1"
 
 
+def list_recorded_dates(db_path: str) -> list[str]:
+    """Return dates represented by sessions or legacy activity samples."""
+    if not Path(db_path).is_file():
+        raise FileNotFoundError(db_path)
+    with database.read_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT date FROM activity_sessions WHERE date != ''
+            UNION
+            SELECT date FROM activity_logs WHERE date != ''
+            ORDER BY date
+            """
+        ).fetchall()
+        return [str(row[0]) for row in rows if row[0]]
+
+
 def report_dates(kind: str, day: date) -> list[str]:
     if kind == "daily":
         return [day.isoformat()]

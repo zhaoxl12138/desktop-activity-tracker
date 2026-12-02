@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 import html
@@ -149,6 +150,13 @@ def build_work_engaged_half_hours(
 ) -> list[int]:
     """Allocate work-learning engaged seconds into 48 exact half-hour buckets."""
     buckets = [0] * 48
+    try:
+        requested_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        day_start = datetime.combine(requested_date, datetime.min.time())
+        day_end = day_start + timedelta(days=1)
+    except (TypeError, ValueError, OverflowError):
+        return buckets
+    cutoff = day_end if through_time is None else datetime.combine(requested_date, through_time)
     for session in sessions:
         if str(session.get("date", "") or "") != date_str:
             continue
@@ -158,19 +166,8 @@ def build_work_engaged_half_hours(
         interval = _session_interval(session)
         if engaged is None or engaged <= 0 or interval is None:
             continue
-        try:
-            requested_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except (TypeError, ValueError, OverflowError):
-            continue
-        day_start = datetime.combine(requested_date, datetime.min.time())
-        day_end = day_start + timedelta(days=1)
         clipped_start = max(interval[0], day_start)
-        clipped_end = min(interval[1], day_end)
-        if through_time is not None:
-            clipped_end = min(
-                clipped_end,
-                datetime.combine(requested_date, through_time),
-            )
+        clipped_end = min(interval[1], cutoff)
         full_span = (interval[1] - interval[0]).total_seconds()
         clipped_span = (clipped_end - clipped_start).total_seconds()
         if full_span > 0 and clipped_span > 0:
@@ -1191,28 +1188,26 @@ def _session_interval(session: dict) -> tuple[datetime, datetime] | None:
     return start_dt, end_dt
 
 
-def _interval_gap_seconds(
-    left: tuple[datetime, datetime],
-    right: tuple[datetime, datetime],
-) -> float:
-    if left[1] < right[0]:
-        return (right[0] - left[1]).total_seconds()
-    if right[1] < left[0]:
-        return (left[0] - right[1]).total_seconds()
-    return 0.0
-
-
 def _build_interruptions_section(
     sessions: list[dict],
     date_range: list[str],
     classification_comparable: bool,
 ) -> dict[str, object]:
-    work_intervals = [
-        interval
-        for session in sessions
-        if str(session.get("category_key", "") or "") in WORK_KEYS
-        if (interval := _session_interval(session)) is not None
-    ]
+    by_work_day: dict[date, list[tuple[datetime, datetime]]] = {}
+    for session in sessions:
+        if str(session.get("category_key", "") or "") in WORK_KEYS:
+            interval = _session_interval(session)
+            if interval is not None:
+                by_work_day.setdefault(interval[0].date(), []).append(interval)
+    work_index = {}
+    for day, intervals in by_work_day.items():
+        starts, latest_ends = [], []
+        for start, end in sorted(intervals):
+            starts.append(start)
+            latest_ends.append(max(end, latest_ends[-1]) if latest_ends else end)
+        work_index[day] = starts, latest_ends
+
+    tolerance = timedelta(minutes=15)
     count = 0
     seen_events: set[tuple[str, ...]] = set()
     for session in sessions:
@@ -1226,11 +1221,14 @@ def _build_interruptions_section(
         interval = _session_interval(session)
         if interval is None:
             continue
-        if any(
-            interval[0].date() == work_interval[0].date()
-            and _interval_gap_seconds(interval, work_interval) <= 15 * 60
-            for work_interval in work_intervals
-        ):
+        start, end = interval
+        indexed = work_index.get(start.date())
+        if indexed is None:
+            continue
+        starts, latest_ends = indexed
+        cutoff = end + min(tolerance, datetime.max - end)
+        position = bisect_right(starts, cutoff) - 1
+        if position >= 0 and start - latest_ends[position] <= tolerance:
             count += 1
     return {
         "date_range": list(date_range),
@@ -1502,50 +1500,28 @@ def _build_workflow_section(
                 str(session.get("end_time", "") or ""),
             ),
         )
+        seen_work = False
+        between_work = 0
+        previous_tool = None
         for session in ordered:
             if str(session.get("category_key", "") or "") not in WORK_KEYS:
+                if seen_work:
+                    between_work += 1
+                previous_tool = None
                 continue
+            seen_work = True
+            non_work_interruptions += between_work
+            between_work = 0
             tool = _stable_tool_identity(session, resolve_display)
+            if previous_tool and tool and previous_tool[0] != tool[0]:
+                switch_count += 1
+            previous_tool = tool
             if tool is None:
                 continue
             identity, display_label = tool
             if identity not in seen_tools:
                 seen_tools.add(identity)
                 tools.append(display_label)
-
-        for previous, current in zip(ordered, ordered[1:]):
-            if (
-                str(previous.get("category_key", "") or "") in WORK_KEYS
-                and str(current.get("category_key", "") or "") in WORK_KEYS
-            ):
-                previous_tool = _stable_tool_identity(
-                    previous,
-                    resolve_display,
-                )
-                current_tool = _stable_tool_identity(
-                    current,
-                    resolve_display,
-                )
-                if (
-                    previous_tool
-                    and current_tool
-                    and previous_tool[0] != current_tool[0]
-                ):
-                    switch_count += 1
-
-        for index, session in enumerate(ordered):
-            if str(session.get("category_key", "") or "") in WORK_KEYS:
-                continue
-            has_work_before = any(
-                str(item.get("category_key", "") or "") in WORK_KEYS
-                for item in ordered[:index]
-            )
-            has_work_after = any(
-                str(item.get("category_key", "") or "") in WORK_KEYS
-                for item in ordered[index + 1 :]
-            )
-            if has_work_before and has_work_after:
-                non_work_interruptions += 1
 
     return {
         "date_range": list(date_range),
@@ -2393,11 +2369,10 @@ def _load_today_snapshot(
     try:
         if use_completed_history_cache:
             def load_completed_history_sessions():
-                return (
-                    {},
-                    database.query_sessions_for_dates(db_path, completed_dates),
-                    {},
+                rows, malformed = _sanitize_sessions(
+                    database.query_sessions_for_dates(db_path, completed_dates)
                 )
+                return {"malformed_dates": malformed}, rows, {}
 
             history_sessions_cache = _DASHBOARD_HISTORY_SESSIONS_CACHE.get_or_load(
                 db_path=db_path,
@@ -2405,29 +2380,24 @@ def _load_today_snapshot(
                 revision=completed_revision,
                 loader=load_completed_history_sessions,
             )
-            raw_range_sessions = [
-                *list(history_sessions_cache.sessions),
-                *database.query_sessions_for_dates(db_path, [today_str]),
-            ]
-        else:
-            raw_range_sessions = database.query_sessions_for_dates(
-                db_path,
-                rhythm_session_dates,
+            today_sessions, malformed_session_dates = _sanitize_sessions(
+                database.query_sessions_for_dates(db_path, [today_str])
             )
-        range_sessions, malformed_session_dates = _sanitize_sessions(
-            raw_range_sessions
-        )
+            malformed_session_dates.update(
+                history_sessions_cache.range_stats["malformed_dates"]
+            )
+            range_sessions = [*history_sessions_cache.sessions, *today_sessions]
+        else:
+            range_sessions, malformed_session_dates = _sanitize_sessions(
+                database.query_sessions_for_dates(db_path, rhythm_session_dates)
+            )
+        names = {}
+        for process in {str(row.get("process_name", "") or "") for row in range_sessions}:
+            names[process] = str(resolve_display(process, []) or process).strip()
         range_sessions = [
             {
                 **session,
-                "display_name": str(
-                    resolve_display(
-                        str(session.get("process_name", "") or ""),
-                        [],
-                    )
-                    or session.get("process_name", "")
-                    or ""
-                ).strip(),
+                "display_name": names[str(session.get("process_name", "") or "")],
             }
             for session in range_sessions
         ]

@@ -85,11 +85,11 @@ class DeepSeekProvider:
 
     def request_json(self, prompt, payload, *, kind, units=1, daily_limit=1,
                      output_limit=512, input_byte_limit=6000,
-                     idempotency_key=None):
+                     idempotency_key=None, privacy_filter=None):
         key = self.key_reader()
         if not key:
             raise RequestDeferred('未配置DeepSeek API密钥')
-        boundary = getattr(self, 'privacy_filter', None)
+        boundary = privacy_filter or getattr(self, 'privacy_filter', None)
         if boundary is not None:
             payload = boundary(kind, payload)
         messages = [{'role': 'system', 'content': prompt},
@@ -110,6 +110,13 @@ class DeepSeekProvider:
                                              idempotency_key=idempotency_key)
         except BudgetUnavailable as exc:
             raise RequestDeferred(str(exc)) from None
+        if boundary is not None:
+            try:
+                if boundary(kind, payload) != payload:
+                    raise RequestDeferred('隐私过滤结果已变化，等待重新构建请求')
+            except Exception:
+                self.budget.cancel_before_send(request_id)
+                raise
         response = None
         try:
             response = self.transport(body, key)
@@ -133,7 +140,7 @@ class DeepSeekProvider:
         except (ValueError, KeyError, IndexError, TypeError):
             raise IntelligenceError('AI返回了无效或不完整的结果') from None
 
-    def classify(self, contexts):
+    def classify(self, contexts, *, privacy_filter=None):
         if not 1 <= len(contexts) <= 5:
             raise ValueError('A classification batch must contain 1-5 titles')
         ids = {c['id'] for c in contexts}
@@ -142,7 +149,7 @@ class DeepSeekProvider:
         result = self.request_json(
             CLASSIFICATION_PROMPT, contexts, kind='classification',
             units=len(contexts), daily_limit=30, output_limit=512,
-            input_byte_limit=14000,
+            input_byte_limit=14000, privacy_filter=privacy_filter,
         )
         items = result.get('items')
         if not isinstance(items, list) or len(items) != len(ids):

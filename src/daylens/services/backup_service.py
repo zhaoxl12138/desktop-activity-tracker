@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
+import json
+import os
 import shutil
 import stat
 import tempfile
@@ -15,7 +18,7 @@ import yaml
 from .. import database, get_data_dir
 from ..app_paths import AppPaths
 from ..utils import _atomic_write_user_config, _validated_user_config
-from .intelligence_state import atomic_json
+from .classification_state_service import atomic_json, state_transaction
 from .recording_preference import RECORDING_PREFERENCE_FILE
 
 
@@ -66,16 +69,42 @@ def _check_existing_backup(path: Path) -> bool:
         return False
 
 
+def _source_id(paths: AppPaths) -> str:
+    return sha256(os.path.normcase(str(paths.database)).encode("utf-8")).hexdigest()[:20]
+
+
+def _daily_backup_path(paths: AppPaths, today: date) -> Path:
+    return paths.backups_dir / f"daily-{today.isoformat()}-{_source_id(paths)}"
+
+
+def _metadata(path: Path) -> dict:
+    try:
+        marker = path / "backup.json"
+        if _is_link(marker):
+            return {}
+        value = json.loads(marker.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) and value.get("version") == 1 else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def daily_backup_exists(paths: AppPaths, today: date) -> bool:
-    folder = paths.backups_dir / f"daily-{today.isoformat()}"
-    return _check_existing_backup(folder) and (folder / "backup.json").is_file()
+    folder = _daily_backup_path(paths, today)
+    return (_check_existing_backup(folder)
+            and _metadata(folder).get("source_id") == _source_id(paths))
 
 
 def latest_backup(paths: AppPaths) -> Path | None:
     try:
-        choices = [path for path in paths.backups_dir.iterdir()
-                   if path.name.startswith(("daily-", "manual-", "before-update-"))
-                   and path.is_dir() and _check_existing_backup(path)]
+        choices = []
+        for path in paths.backups_dir.iterdir():
+            if not path.name.startswith(("daily-", "manual-", "before-update-")) or not _check_existing_backup(path):
+                continue
+            metadata = _metadata(path)
+            if path.name.startswith("before-update-") and metadata.get("type") != "before-update":
+                continue
+            if metadata.get("source_id") == _source_id(paths):
+                choices.append(path)
         return max(choices, key=lambda path: path.stat().st_mtime, default=None)
     except OSError:
         return None
@@ -102,25 +131,37 @@ def create_backup(
     config_path: str | Path,
     *,
     today: date | None = None,
+    before_update: str | None = None,
 ) -> Path:
+    if today is not None and before_update is not None:
+        raise ValueError("A backup cannot be both daily and before-update.")
     if today and daily_backup_exists(paths, today):
-        return paths.backups_dir / f"daily-{today.isoformat()}"
-    name = (f"daily-{today.isoformat()}" if today
-            else f"manual-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}")
+        return _daily_backup_path(paths, today)
+    if before_update is not None:
+        kind, name = "before-update", f"before-update-{before_update}"
+    elif today:
+        kind, name = "daily", _daily_backup_path(paths, today).name
+    else:
+        kind, name = "manual", f"manual-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
 
     def build(stage: Path) -> None:
-        database.snapshot_database(paths.database, stage / _DATABASE_NAME)
+        # A SQLite correction and its JSON decision carry a shared commit
+        # marker. Finish replay and hold the same lock during both copies.
+        with state_transaction(paths.intelligence_dir):
+            database.snapshot_database(paths.database, stage / _DATABASE_NAME)
+            _copy_path(paths.intelligence_dir, stage / "intelligence")
         _copy_path(Path(config_path), stage / "config.yaml")
         _copy_path(Path(get_data_dir()) / "user_config.yaml", stage / "user_config.yaml")
         _copy_path(Path(get_data_dir()) / RECORDING_PREFERENCE_FILE, stage / RECORDING_PREFERENCE_FILE)
         _copy_path(paths.recovery_file, stage / _RECOVERY_NAME)
-        for source, name in zip((paths.reports_dir, paths.phone_archive, paths.intelligence_dir), _PORTABLE_DIRECTORIES):
+        for source, name in zip((paths.reports_dir, paths.phone_archive), _PORTABLE_DIRECTORIES[:2]):
             _copy_path(source, stage / name)
         atomic_json(stage / "backup.json", {
             "version": 1,
             "snapshot_id": uuid4().hex,
+            "source_id": _source_id(paths),
             "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "type": "daily" if today else "manual",
+            "type": kind,
         })
 
     return _publish_snapshot(paths.backups_dir, name, build)

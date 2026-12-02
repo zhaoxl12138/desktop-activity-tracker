@@ -13,10 +13,10 @@ from .intelligence_budget import IntelligenceBudget
 from .intelligence_client import DeepSeekProvider, LEGAL_CATEGORIES, RequestDeferred
 from .intelligence_credentials import read_key
 from .classification_state_service import ClassificationStateService, state_transaction
-from .intelligence_privacy import classification_payload
+from .intelligence_privacy import classification_payload, privacy_revision
 from .intelligence_state import DEFAULT_SETTINGS, atomic_json, load_overrides, load_settings, title_context
 from .intelligence_evidence import (
-    ReviewQueue, load_patterns, match_pattern, redact_title, save_patterns,
+    ReviewQueue, load_patterns, match_pattern, save_patterns,
 )
 
 
@@ -35,8 +35,6 @@ class IntelligenceScheduler:
         self.budget = IntelligenceBudget(self.directory / 'budget.json',
                                          self.settings['monthly_budget_micros'])
         self.provider = provider or DeepSeekProvider(self.budget, read_key)
-        if isinstance(self.provider, DeepSeekProvider):
-            self.provider.privacy_filter = self._outbound_boundary
         self.key_available = bool(getattr(self.provider, 'key_reader', lambda: True)())
         self.pending = OrderedDict()
         self.active = OrderedDict()
@@ -70,10 +68,12 @@ class IntelligenceScheduler:
             'apply': False,
         }
 
-    def _outbound_boundary(self, kind, payload):
+    def _outbound_boundary(self, kind, payload, expected_revision=None):
         settings = load_settings(self.directory)
         if not settings['enabled'] or not settings['classification_enabled']:
             raise RequestDeferred('智能分类已关闭')
+        if expected_revision is not None and privacy_revision(settings) != expected_revision:
+            raise RequestDeferred('隐私设置已变化，等待重新构建分类请求')
         safe = classification_payload(payload, settings)
         if not safe:
             raise RequestDeferred('没有允许发送的标题')
@@ -90,12 +90,11 @@ class IntelligenceScheduler:
         }
 
     def _record_recent(self, process, title, active_seconds, confirmed_category=''):
-        if title_context(process, title, self.settings, 'privacy') is None:
+        context = title_context(process, title, self.settings, 'privacy')
+        if context is None:
             return
         app = str(process or '').strip().casefold()
-        safe_title = redact_title(title)
-        if not app or not safe_title:
-            return
+        safe_title = context['title']
         now = self.clock()
         rows = [row for row in self.recent_by_app.get(app, [])
                 if now - row['_seen'] <= 600 and row['title'] != safe_title]
@@ -280,6 +279,9 @@ class IntelligenceScheduler:
             if identity in self.cache:
                 self.cache[identity]['last_used_at'] = datetime.now().isoformat(timespec='seconds')
                 return self._decorate_ai_decision(context, self.cache[identity])
+            if title_context(process, title, self.settings, 'privacy') is None:
+                self.current_identity = None
+                return None
             if self.day != datetime.now().date():
                 self.day = datetime.now().date()
                 self.attempted.clear()
@@ -312,11 +314,16 @@ class IntelligenceScheduler:
             batch = [self.pending.popitem(last=False)[1][0] for _ in range(min(5, len(self.pending)))]
             self.attempted.update(c['id'] for c in batch)
             generation = self.generation
+            expected_revision = privacy_revision(self.settings)
         try:
-            outgoing = classification_payload(batch, load_settings(self.directory))
-            if not outgoing:
-                return
-            result = self.provider.classify(outgoing)
+            outgoing = self._outbound_boundary('classification', batch, expected_revision)
+            if isinstance(self.provider, DeepSeekProvider):
+                result = self.provider.classify(
+                    outgoing, privacy_filter=lambda kind, payload:
+                    self._outbound_boundary(kind, payload, expected_revision),
+                )
+            else:
+                result = self.provider.classify(outgoing)
             if not isinstance(result, dict):
                 return
             with self.lock:

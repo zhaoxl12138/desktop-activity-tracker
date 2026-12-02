@@ -294,27 +294,41 @@ def test_large_sampling_gap_closes_session(monkeypatch):
 
 
 def test_short_sampling_gap_leaves_unknown_time_between_sessions(monkeypatch):
+    wall = [datetime(2026, 12, 1, 9)]
+    elapsed = [0.0]
+
+    class Clock:
+        @staticmethod
+        def now():
+            return wall[0]
+
+    monkeypatch.setattr("daylens.session_tracker.datetime", Clock)
     monkeypatch.setattr("daylens.session_tracker._get_cursor_pos", lambda: (0, 0))
     monkeypatch.setattr("daylens.session_tracker._get_keyboard_snapshot", lambda: b"")
     ended = []
     tracker = SessionTracker(
         config={"tracker": {"sample_interval_seconds": 1, "flush_interval_seconds": 99, "min_session_seconds": 1}},
         classifier=FakeClassifier(), on_session_end=ended.append,
+        monotonic_clock=lambda: elapsed[0], account_elapsed_time=True,
     )
     window = {"process_name": "Code.exe", "window_title": "main.py", "exe_path": ""}
     tracker.tick(0, window)
     original_session_id = tracker.current_session.session_id
-    last_observed_at = tracker._last_tick_wall_time
-    tracker._last_tick_wall_time -= timedelta(seconds=10)
-
+    wall[0] += timedelta(seconds=1)
+    elapsed[0] += 1
+    tracker.tick(0, window)
+    last_observed_at = wall[0]
+    wall[0] += timedelta(seconds=10)
+    elapsed[0] += 10
     tracker.tick(0, window)
 
     assert ended and ended[0].switch_reason == "sampling_gap"
     assert ended[0].session_id == original_session_id
-    assert ended[0].end_time == last_observed_at - timedelta(seconds=10)
-    assert ended[0].duration_seconds == 1
+    assert ended[0].start_time < ended[0].end_time == last_observed_at
+    assert ended[0].duration_seconds == 2
     assert tracker.current_session is not None
     assert tracker.current_session.session_id != original_session_id
+    assert tracker.current_session.start_time - ended[0].end_time == timedelta(seconds=10)
     assert tracker.current_session.duration_seconds == 1
 
 

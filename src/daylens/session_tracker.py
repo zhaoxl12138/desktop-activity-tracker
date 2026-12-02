@@ -1,4 +1,4 @@
-"""Session tracker — 1s sampling + session aggregation + state machine."""
+"""Turn foreground samples into bounded, persistable usage sessions."""
 
 import copy
 import ctypes
@@ -204,7 +204,8 @@ class SessionTracker:
                  on_session_end=None, on_flush=None,
                  audio_detector=None, monotonic_clock=None,
                  on_session_rewrite=None,
-                 on_ai_classification_applied=None):
+                 on_ai_classification_applied=None, *,
+                 account_elapsed_time=False):
         tracker = config.get("tracker", {})
         self.sample_interval = tracker.get("sample_interval_seconds",
             config.get("sample_interval_seconds", 1))
@@ -215,7 +216,7 @@ class SessionTracker:
         self.entertainment_idle_threshold = tracker.get(
             "entertainment_idle_threshold_seconds", 300)
         self.min_session = tracker.get("min_session_seconds",
-            config.get("min_session_seconds", 2))
+            config.get("min_session_seconds", 1))
         self.cross_group_grace = tracker.get("cross_group_grace_seconds", 30)
 
         self.classifier = classifier
@@ -226,6 +227,7 @@ class SessionTracker:
         )
         self._on_session_end = on_session_end
         self._on_flush = on_flush
+        self._last_submitted_session_id = None
         # Rewrites are idempotent upserts of an already-ended session_id.
         # They intentionally use a distinct callback from lifecycle events.
         self._on_session_rewrite = on_session_rewrite
@@ -252,6 +254,10 @@ class SessionTracker:
         self._idle_corrected: bool = False  # back-correct threshold window once per idle period
         self._awaiting_activity: bool = False  # don't create new session while idle after auto-close
         self._last_tick_wall_time: datetime | None = None
+        self._last_tick_monotonic: float | None = None
+        self._account_elapsed_time = account_elapsed_time
+        self._uncredited_seconds = 0.0
+        self._tick_seconds = self.sample_interval
         self._last_attention_state: str = "idle"
         self._video_silent_idle: float = 0.0
         self._provisional_attention: list[dict] = []
@@ -270,6 +276,22 @@ class SessionTracker:
     @property
     def current_session(self) -> ActivitySession | None:
         return self._current
+
+    @property
+    def recovery_tail(self) -> ActivitySession | None:
+        """Preserve unresolved observations that qualify for normal persistence."""
+        if self._current is None:
+            return None
+        session = copy.copy(self._current)
+        if self._pending_switch is not None:
+            self._credit_pending_to_session(
+                session, self._pending_switch, transfer_provisional=False
+            )
+        if not self._should_persist(session):
+            return None
+        session.end_time = self._close_observed_interval(session)
+        session.switch_reason = session.switch_reason or "shutdown"
+        return session
 
     def pending_rewrite_sessions(self) -> tuple[ActivitySession, ...]:
         """Return detached rewrite copies for persistence or recovery."""
@@ -308,16 +330,20 @@ class SessionTracker:
         if not self._retry_attention_rewrites():
             return False
         if self._current is None:
+            if reason == "paused":
+                self._reset_sample_timing()
             return True
         if self._pending_switch is not None:
             self._credit_pending_to_session(self._current, self._pending_switch)
             self._pending_switch = None
-        self._current.end_time = datetime.now()
+        self._current.end_time = self._close_observed_interval(self._current)
         self._current.switch_reason = reason
         persisted = self._emit_session()
         if persisted:
             self._provisional_attention.clear()
             self._refresh_rewrite_capacity()
+            if reason == "paused":
+                self._reset_sample_timing()
         return persisted
 
     def replace_classifier(self, replacement_classifier) -> bool:
@@ -344,7 +370,7 @@ class SessionTracker:
                 session.effective_seconds,
                 session.idle_seconds,
             )
-            session.end_time = datetime.now()
+            session.end_time = self._close_observed_interval(session)
             session.switch_reason = "classification_change"
             pending = self._pending_switch
             if pending is not None:
@@ -467,6 +493,8 @@ class SessionTracker:
                 entry["owner"] = new_owner
 
     def _mark_provisional_persisted(self, session: ActivitySession) -> None:
+        if self._last_submitted_session_id != session.session_id:
+            return
         for entry in self._provisional_attention:
             if entry["owner"] is session:
                 entry["persisted"] = True
@@ -477,10 +505,12 @@ class SessionTracker:
         category_key: str,
         audio_playing: bool,
     ) -> None:
+        if self._tick_seconds == 0:
+            return
         self._provisional_attention.append(
             {
                 "owner": owner,
-                "seconds": self.sample_interval,
+                "seconds": self._tick_seconds,
                 "target": (
                     "passive"
                     if category_key == "video" and audio_playing
@@ -605,7 +635,7 @@ class SessionTracker:
     # ── Tick ────────────────────────────────────────────────────────
 
     def tick(self, idle_seconds, win_info):
-        """Called every sample_interval by the worker loop.
+        """Account for one foreground observation.
 
         Session splitting uses activity domains instead of per-window keys:
           - Same domain (e.g. VS Code → Obsidian) → continues one session
@@ -624,12 +654,21 @@ class SessionTracker:
             if self._last_tick_wall_time is not None
             else 0.0
         )
+        monotonic_now = self._monotonic_clock() if self._account_elapsed_time else None
+        elapsed = (
+            monotonic_now - self._last_tick_monotonic
+            if monotonic_now is not None and self._last_tick_monotonic is not None
+            else None
+        )
+        gap_seconds = max(elapsed_since_tick, elapsed or 0)
         system_gap_threshold = max(120, self.idle_threshold * 2)
         sampling_gap_threshold = max(5.0, float(self.sample_interval) * 3.0)
         gap_reason = None
-        if elapsed_since_tick > system_gap_threshold:
+        if elapsed_since_tick < 0:
+            gap_reason = "clock_rollback"
+        elif gap_seconds > system_gap_threshold:
             gap_reason = "system_gap"
-        elif elapsed_since_tick > sampling_gap_threshold:
+        elif gap_seconds > sampling_gap_threshold:
             gap_reason = "sampling_gap"
         if gap_reason is not None:
             if self._current is not None:
@@ -658,7 +697,7 @@ class SessionTracker:
                         transfer_provisional=False,
                     )
                     self._pending_switch = None
-                gap_session.end_time = self._last_tick_wall_time
+                gap_session.end_time = self._close_observed_interval(gap_session)
                 gap_session.switch_reason = gap_reason
                 try:
                     persisted = self._emit_session()
@@ -712,7 +751,18 @@ class SessionTracker:
             self._reset_idle_epoch()
             self._video_silent_idle = 0.0
             self._awaiting_activity = gap_reason == "system_gap"
+            self._uncredited_seconds = 0.0
         self._last_tick_wall_time = now
+        self._last_tick_monotonic = monotonic_now
+        if monotonic_now is None:
+            self._tick_seconds = self.sample_interval
+        else:
+            # Keep fractional elapsed time until the next observation. Storage,
+            # attention and report counters all use the same whole seconds.
+            span = float(self.sample_interval) if elapsed is None or gap_reason else max(0.0, elapsed)
+            credited = self._uncredited_seconds + span
+            self._tick_seconds = int(credited)
+            self._uncredited_seconds = credited - self._tick_seconds
 
         # Resolve window info
         if win_info and (win_info.get("process_name") or win_info.get("window_title")):
@@ -761,7 +811,7 @@ class SessionTracker:
                                 and idle_seconds <= self.idle_threshold)
                 ai_decision = intelligence.observe(
                     process_name, raw_title, base_category, self.classification_version,
-                    active_seconds=self.sample_interval if prior_active else 0,
+                    active_seconds=self._tick_seconds if prior_active else 0,
                 )
                 proposed = (ai_decision or {}).get('category')
                 decision_source = (ai_decision or {}).get('source')
@@ -1130,8 +1180,18 @@ class SessionTracker:
         if now - self._last_flush_at < self.flush_interval:
             return
         self._last_flush_at = now
-        if self._on_flush and self._current is not None:
-            self._on_flush(self._current)
+        session = self._current
+        if self._on_flush and session is not None and self._should_persist(session):
+            if self._on_flush(session) is not False:
+                self._last_submitted_session_id = session.session_id
+
+    def _reset_sample_timing(self) -> None:
+        self._last_tick_wall_time = None
+        self._last_tick_monotonic = None
+        self._uncredited_seconds = 0.0
+
+    def _close_observed_interval(self, session: ActivitySession) -> datetime:
+        return max(session.start_time, session.end_time, self._last_tick_wall_time or session.end_time)
 
     def _tick_grace_current(self, now):
         """Tick the current session during cross-domain grace period,
@@ -1172,7 +1232,7 @@ class SessionTracker:
             self._reset_idle_epoch()
             p["idle_corrected"] = False
         else:
-            self._persistent_idle += self.sample_interval
+            self._persistent_idle += self._tick_seconds
 
         bucket = self._attention_bucket(
             p.get("cat_key", ""),
@@ -1180,7 +1240,7 @@ class SessionTracker:
             work_voice_active,
         )
         self._last_attention_state = bucket
-        p[f"{bucket}_during_grace"] += self.sample_interval
+        p[f"{bucket}_during_grace"] += self._tick_seconds
         if not active and bucket == "engaged" and not work_voice_active:
             self._record_provisional_attention(
                 p,
@@ -1190,7 +1250,7 @@ class SessionTracker:
 
         if p.get("cat_key") == "video" and not active and not audio_playing:
             p["video_silent_idle"] = (
-                p.get("video_silent_idle", 0) + self.sample_interval
+                p.get("video_silent_idle", 0) + self._tick_seconds
             )
         else:
             p["video_silent_idle"] = 0
@@ -1246,7 +1306,7 @@ class SessionTracker:
         if self._current is None:
             return
         self._current.end_time = now
-        self._current.duration_seconds += self.sample_interval
+        self._current.duration_seconds += self._tick_seconds
 
         # ── Cursor / keyboard tracking ─────────────────────────────────
         # Only cursor movement and real keystrokes count as user activity.
@@ -1270,7 +1330,7 @@ class SessionTracker:
             self._reset_idle_epoch()
             self._activity_from_hook = False
         else:
-            self._persistent_idle += self.sample_interval
+            self._persistent_idle += self._tick_seconds
 
         # Audio can make an idle video sample passive, but never resets the
         # keyboard/mouse idle clock or makes a non-video sample effective.
@@ -1292,11 +1352,11 @@ class SessionTracker:
         )
         self._last_attention_state = bucket
         if bucket == "engaged":
-            self._current.engaged_seconds += self.sample_interval
+            self._current.engaged_seconds += self._tick_seconds
         elif bucket == "passive":
-            self._current.passive_seconds += self.sample_interval
+            self._current.passive_seconds += self._tick_seconds
         else:
-            self._current.idle_seconds += self.sample_interval
+            self._current.idle_seconds += self._tick_seconds
         if not active and bucket == "engaged" and not work_voice_active:
             self._record_provisional_attention(
                 self._current,
@@ -1312,7 +1372,7 @@ class SessionTracker:
         self._sync_effective(self._current)
 
         if self._current.category_key == "video" and not active and not audio_playing:
-            self._video_silent_idle += self.sample_interval
+            self._video_silent_idle += self._tick_seconds
         else:
             self._video_silent_idle = 0.0
 
@@ -1335,7 +1395,7 @@ class SessionTracker:
                 self._video_silent_idle,
                 session.duration_seconds,
             )
-            session.end_time = now - timedelta(seconds=trailing)
+            session.end_time = max(session.start_time, now - timedelta(seconds=trailing))
             session.duration_seconds -= trailing
 
             idle_trim = min(trailing, session.idle_seconds)
@@ -1380,10 +1440,22 @@ class SessionTracker:
         if not correction_attempted:
             self._retry_attention_rewrites()
 
+    def _should_persist(self, session: ActivitySession) -> bool:
+        return (session.duration_seconds >= self.min_session
+                or session._db_row_id > 0
+                or session.session_id == self._last_submitted_session_id)
+
     def _emit_session(self):
         if self._current is None:
             return True
         session = self._current
+        if not self._should_persist(session):
+            self._provisional_attention = [
+                entry for entry in self._provisional_attention if entry["owner"] is not session
+            ]
+            self._current = None
+            self._refresh_rewrite_capacity()
+            return True
         if not self._can_persist_provisional_owner(session):
             self._rewrite_backpressured = True
             raise AttentionRewriteBackpressure(
@@ -1393,6 +1465,7 @@ class SessionTracker:
             persisted = self._on_session_end(session)
             if persisted is False:
                 return False
+            self._last_submitted_session_id = session.session_id
             self._mark_provisional_persisted(session)
         self._current = None
         return True

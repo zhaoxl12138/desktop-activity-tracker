@@ -42,7 +42,7 @@ from ..services.daily_observation import (
     load_daily_observation,
 )
 from ..services.intelligence_state import load_settings as load_intelligence_settings
-from ..services.phone_usage import PhoneArchiveSync, find_phone_archive, sync_phone_archive_status
+from ..services.phone_usage import PhoneArchiveMirror, PhoneArchiveSync, find_phone_archive
 from ..services.reports_service import (
     ReportJob,
     execute_report_job,
@@ -133,6 +133,7 @@ class MainWindow(QMainWindow):
         self._day_activity_dialog = None
         self._phone_sync_day: date | None = None
         self._phone_retry_at = 0.0
+        self._phone_mirror = PhoneArchiveMirror()
         self.current_theme = ui_style.apply_theme(self.config.get("theme", "dark"))
         self.background_tasks = BackgroundTaskQueue(parent=self)
         self.background_tasks.task_completed.connect(
@@ -236,7 +237,9 @@ class MainWindow(QMainWindow):
         }
         self.pages["goals"] = DailyGoalsPage(self.paths.intelligence_dir)
         self.pages["phone"] = PhoneUsagePage(self.paths.phone_archive, self.background_tasks)
-        self.pages["phone"].refresh_requested.connect(self._queue_phone_archive_sync)
+        self.pages["phone"].refresh_requested.connect(
+            lambda: self._queue_phone_archive_sync(force_verification=True)
+        )
         self.pages["phone"].receiver_settings_requested.connect(self._open_phone_receiver_settings)
         self.pages["stats"] = StatisticsPage(
             self.pages["software"], self.pages["category"],
@@ -959,12 +962,16 @@ class MainWindow(QMainWindow):
 
     def _toggle_pause(self) -> None:
         try:
-            if self.worker.is_paused():
+            if self.worker.is_paused() and not getattr(self.worker, "pause_save_pending", False):
                 self.worker.resume()
             else:
                 self.worker.pause()
         except OSError as error:
-            QMessageBox.warning(self, "暂停状态保存失败", f"当前已暂停。请检查数据目录的写入权限。\n{error}")
+            if getattr(self.worker, "pause_save_pending", False):
+                message = "当前已暂停。重启前请重试保存，否则重启后可能恢复记录。"
+            else:
+                message = "当前仍已暂停。请检查数据目录的写入权限后重试。"
+            QMessageBox.warning(self, "记录设置保存失败", f"{message}\n{error}")
         self._update_pause_button()
         health = getattr(self.worker, "health", None)
         if health is not None:
@@ -972,7 +979,7 @@ class MainWindow(QMainWindow):
 
     def _update_pause_button(self) -> None:
         if self.worker.is_paused():
-            self.btn_pause.setText("继续记录")
+            self.btn_pause.setText("重试保存暂停" if getattr(self.worker, "pause_save_pending", False) else "继续记录")
             self.btn_pause.setStyleSheet(ui_style.get_button_primary_style())
         else:
             self.btn_pause.setText("暂停记录")
@@ -1149,14 +1156,15 @@ class MainWindow(QMainWindow):
             if time.monotonic() >= self._phone_retry_at and self._queue_phone_archive_sync():
                 self._phone_retry_at = time.monotonic() + 300
 
-    def _queue_phone_archive_sync(self) -> bool:
+    def _queue_phone_archive_sync(self, *, force_verification: bool = False) -> bool:
         obsidian_path = self._live_obsidian_path()
         archive = self.paths.phone_archive
         today = date.today()
+        mirror = self._phone_mirror
 
         def copy_records():
             source = find_phone_archive(obsidian_path)
-            result = sync_phone_archive_status(source, archive, today)
+            result = mirror.sync(source, archive, today, force=force_verification)
             return today, result
 
         return self.background_tasks.submit("phone:sync", copy_records)

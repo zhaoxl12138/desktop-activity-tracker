@@ -60,6 +60,10 @@ class IntelligenceSettings(QGroupBox):
         self.cloud_exclusions = QLineEdit(', '.join(settings.get('cloud_excluded_apps', ())))
         self.cloud_exclusions.setPlaceholderText('进程名用逗号分隔，例如 notepad.exe')
         root.addWidget(self.cloud_exclusions)
+        root.addWidget(QLabel('排除的标题关键词（仅限云端）'))
+        self.cloud_excluded_words = QLineEdit(', '.join(settings.get('cloud_excluded_words', ())))
+        self.cloud_excluded_words.setPlaceholderText('关键词用逗号分隔')
+        root.addWidget(self.cloud_excluded_words)
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.Password)
         self.key.setMaxLength(512)
@@ -88,7 +92,7 @@ class IntelligenceSettings(QGroupBox):
         for button in (self.save_key_button, self.delete_key_button, self.test_button):
             button.setStyleSheet(ui_style.get_button_secondary_style())
         self.save_button.setStyleSheet(ui_style.get_button_primary_style())
-        for edit in (self.key, self.budget, self.cloud_exclusions):
+        for edit in (self.key, self.budget, self.cloud_exclusions, self.cloud_excluded_words):
             edit.setStyleSheet(ui_style.get_input_style())
         for label in (self.key_state, self.usage, self.status):
             label.setStyleSheet(f"color: {ui_style.COLORS['text_secondary']}; font-size: 12px;")
@@ -155,6 +159,7 @@ class IntelligenceSettings(QGroupBox):
                 'behavior_analysis_enabled': self._legacy_behavior_analysis_enabled,
                 'monthly_budget_micros': round(self.budget.value() * 1_000_000),
                 'cloud_excluded_apps': self.cloud_exclusions.text().replace('，', ',').split(','),
+                'cloud_excluded_words': self.cloud_excluded_words.text().replace('，', ',').split(','),
             })
             self._reload_worker()
             self._set_status('智能设置已保存')

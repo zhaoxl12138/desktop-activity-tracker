@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import shutil
-import sqlite3
 from pathlib import Path
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
 
 from .. import exporter
+from .report_archive import monthly_report_path, weekly_report_path
+from .report_evidence_service import list_recorded_dates
 
 
 _REPORT_TYPE_NAMES = {
@@ -61,13 +62,13 @@ def _sync_generated_reports(paths, obsidian_path, reports_dir):
 
 def execute_report_job(job: ReportJob) -> dict[str, object]:
     """Execute a report job without touching GUI objects."""
-    from .report_finalization import close_recorded_periods, may_refresh_draft, remember_draft
+    from .report_finalization import close_recorded_periods
+    from .report_sections import may_refresh_draft
 
     if job.kind == "finalize":
         return close_recorded_periods(job.db_path, job.reports_dir, job.obsidian_path)
     if job.kind == "quick":
         report_path = generate_daily_report(job.db_path, job.reports_dir)
-        remember_draft(job.reports_dir, report_path)
         result = {
             "kind": job.kind,
             "generated_paths": [report_path],
@@ -88,8 +89,6 @@ def execute_report_job(job: ReportJob) -> dict[str, object]:
             job.reports_dir,
         )
         generated = [report_path] if report_path else []
-        if report_path:
-            remember_draft(job.reports_dir, report_path)
         return {
             "kind": job.kind,
             "generated_paths": generated,
@@ -102,8 +101,6 @@ def execute_report_job(job: ReportJob) -> dict[str, object]:
             job.db_path,
             job.reports_dir,
         ))
-        for path in generated:
-            remember_draft(job.reports_dir, path)
         ai = run_scheduled_reviews(
             job.db_path, job.reports_dir,
             directory=Path(job.db_path).resolve().parent / 'intelligence',
@@ -157,8 +154,7 @@ def _report_files(reports_dir: str, subdir: str) -> tuple[list[str], dict[str, s
 
 
 def _set_report_status(row: dict, state: dict, candidate: str | None) -> None:
-    from .report_finalization import report_digest
-    from .report_sections import report_file_identity
+    from .report_sections import report_digest, report_file_identity
 
     candidate_only = candidate and os.path.abspath(candidate) == row["file_path"]
     if candidate and (state.get("review") is not False or candidate_only):
@@ -315,23 +311,6 @@ def auto_generate_daily_report(db_path: str, reports_dir: str) -> str | None:
         return None
 
 
-def list_recorded_dates(db_path: str) -> list[str]:
-    """Return every date represented by Session or legacy sample data."""
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            """
-            SELECT date FROM activity_sessions WHERE date != ''
-            UNION
-            SELECT date FROM activity_logs WHERE date != ''
-            ORDER BY date
-            """
-        ).fetchall()
-        return [str(row[0]) for row in rows if row[0]]
-    finally:
-        conn.close()
-
-
 def backfill_missing_daily_reports(
     db_path: str,
     reports_dir: str,
@@ -393,25 +372,6 @@ def sync_report_to_obsidian(filepath: str, obsidian_path: str) -> str | None:
 def today_report_path(reports_dir: str) -> str:
     today = datetime.now().strftime("%Y-%m-%d")
     return exporter.daily_report_path(os.path.join(reports_dir, "daily"), today)
-
-
-def weekly_report_path(reports_dir: str, year: int = None, week_number: int = None) -> str:
-    """Return the file path for the weekly report (current or specified period)."""
-    if year is None or week_number is None:
-        today = date.today()
-        year, week_number, _ = today.isocalendar()
-    from ..exporter import _week_dates
-    dates = _week_dates(year, week_number)
-    return os.path.join(reports_dir, "weekly", f"{dates[0]}_{dates[-1]}_weekly.md")
-
-
-def monthly_report_path(reports_dir: str, year: int = None, month: int = None) -> str:
-    """Return the file path for the monthly report (current or specified period)."""
-    if year is None or month is None:
-        today = date.today()
-        year = today.year
-        month = today.month
-    return os.path.join(reports_dir, "monthly", f"{year}-{month:02d}_monthly.md")
 
 
 def weekly_report_exists(reports_dir: str) -> bool:

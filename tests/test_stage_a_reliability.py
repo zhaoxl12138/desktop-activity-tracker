@@ -19,7 +19,7 @@ class Provider:
         return {r['id']: {'category':'reading','certainty':'high','reason':'course'} for r in rows}
 
 
-def test_legacy_exclusion_does_not_remove_redacted_recent_title(tmp_path):
+def test_legacy_exclusion_filters_recent_titles_before_sending(tmp_path):
     save_settings(tmp_path, dict(DEFAULT_SETTINGS, enabled=True, excluded_words=['PrivateProject']))
     provider = Provider()
     scheduler = IntelligenceScheduler(tmp_path, provider=provider)
@@ -28,7 +28,7 @@ def test_legacy_exclusion_does_not_remove_redacted_recent_title(tmp_path):
         scheduler.observe('chrome.exe','HAL3 Request','browser_general','v1',active_seconds=5)
     scheduler.process_pending(force=True)
     assert provider.calls
-    assert 'PrivateProject' in str(provider.calls)
+    assert 'PrivateProject' not in str(provider.calls)
     assert 'alice@example.com' not in str(provider.calls)
 
 
@@ -45,6 +45,21 @@ def test_disabling_ai_blocks_outbound_request(tmp_path):
             'id': 'one', 'app': 'chrome.exe', 'title': 'PrivateProject',
             'base_category': 'browser_general', 'active_seconds': 30,
         }])
+
+
+def test_recent_title_redacts_full_local_paths(tmp_path):
+    save_settings(tmp_path, dict(DEFAULT_SETTINGS, enabled=True))
+    provider = Provider()
+    scheduler = IntelligenceScheduler(tmp_path, provider=provider)
+    scheduler.observe('chrome.exe', r'Editor C:\Team Shared\Quarterly Notes.txt', 'browser_general', 'v1')
+    scheduler.observe('chrome.exe', r'Editor \\files\Team Shared\Private Agenda.txt', 'browser_general', 'v1')
+    for _ in range(6):
+        scheduler.observe('chrome.exe', 'Public reference', 'browser_general', 'v1', active_seconds=5)
+    scheduler.process_pending(force=True)
+    recent = provider.calls[0][0]['recent_titles']
+    assert 'Editor [路径]' in {row['title'] for row in recent}
+    assert 'Notes.txt' not in str(recent)
+    assert 'Agenda.txt' not in str(recent)
 
 
 def test_stale_pattern_hits_cannot_revert_manual_edit(tmp_path):

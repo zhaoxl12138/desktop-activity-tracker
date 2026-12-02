@@ -13,7 +13,8 @@ from .intelligence_credentials import read_key
 from .intelligence_report_service import generate_budget_review, render_review
 from .intelligence_reviews import NoReviewData, review_period
 from .intelligence_state import atomic_json, load_settings
-from .report_sections import REPORT_WRITE_LOCK, attach_summary
+from .report_archive import monthly_report_path, weekly_report_path
+from .report_sections import attach_summary, report_state_lock
 
 _RUN_LOCK = threading.Lock()
 FACT_SOURCE_VERSION = 'normalized-title-v2'
@@ -35,7 +36,6 @@ def due_periods(start: date, now: datetime):
 
 
 def ensure_native_report(db_path, reports_dir, kind, day):
-    from .reports_service import weekly_report_path, monthly_report_path
     root = Path(reports_dir)
     year, week, _ = day.isocalendar()
     if kind == 'daily':
@@ -47,9 +47,8 @@ def ensure_native_report(db_path, reports_dir, kind, day):
     else:
         path = Path(monthly_report_path(str(root), day.year, day.month))
         create = lambda: exporter.export_monthly_report(db_path, day.year, day.month, str(root / 'monthly'))
-    with REPORT_WRITE_LOCK:
-        if not path.exists():
-            create()
+    if not path.exists():
+        create()
     return path
 
 
@@ -166,7 +165,8 @@ def _run(db_path, reports_dir, now, directory, generate):
                         status = '部分智能汇总未完成，将于次日低频补生成'
                 else:
                     path = ensure_native_report(db_path, reports_dir, kind, day)
-                    attach_summary(path, render_review(result), result)
+                    with report_state_lock(reports_dir):
+                        attach_summary(path, render_review(result), result)
                     generated.append(str(path))
                     state['done'][identity] = 'ready'
                     failures.pop(identity, None)
