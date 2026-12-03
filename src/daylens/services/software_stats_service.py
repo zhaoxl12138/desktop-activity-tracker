@@ -5,10 +5,13 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from datetime import datetime
+from pathlib import Path
 
 from .. import database, exporter
 from ..utils import fmt_seconds, normalize_category_bucket_key, normalize_category_display_name
+from .report_archive import report_path_lock
 
 
 def load_software_rows(db_path: str, display_name_mapping: dict[str, str]) -> list[dict[str, str]]:
@@ -86,7 +89,30 @@ def _atomic_copy_to_target(source_path: str, target_path: str) -> None:
                 shutil.copyfileobj(source, destination)
             destination.flush()
             os.fsync(destination.fileno())
-        os.replace(temp_path, target_path)
+        with report_path_lock(Path(target_path), "该文件正在由 DayLens 导出，请稍后重试。"):
+            _replace_export(temp_path, target_path)
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+def _replace_export(temp_path: str, target_path: str) -> None:
+    # A short-lived Windows handle can outlast the previous replacement.
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            os.replace(temp_path, target_path)
+            return
+        except PermissionError as error:
+            winerror = getattr(error, "winerror", None)
+            if winerror not in (5, 32, 33):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PermissionError(
+                    error.errno,
+                    "无法替换导出文件，请先关闭占用它的程序或检查写权限。",
+                    target_path,
+                    winerror,
+                ) from error
+            time.sleep(min(0.025, remaining))

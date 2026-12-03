@@ -280,19 +280,41 @@ def init_db(db_path: str, *, busy_timeout_ms: int = 5000):
         timeout=bounded_timeout / 1000.0,
     )
     try:
+        deadline = time.monotonic() + bounded_timeout / 1000.0
         conn.execute(f"PRAGMA busy_timeout={bounded_timeout}")
-        conn.execute("PRAGMA journal_mode=WAL")
+        _enable_wal(conn, deadline)
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(SCHEMA)
-        _run_migrations(conn)
-        _ensure_runtime_indexes(conn)
-        _ensure_activity_revision_triggers(conn)
-        conn.commit()
+        remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+        with conn:
+            # executescript can commit a pending transaction. Acquire the write
+            # lock inside the script, before any schema or migration reads.
+            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            _run_migrations(conn)
+            _ensure_runtime_indexes(conn)
+            _ensure_activity_revision_triggers(conn)
+        conn.execute(f"PRAGMA busy_timeout={bounded_timeout}")
         conn._commit_count = 0
         return conn
-    except Exception:
+    except BaseException:
         conn.close()
         raise
+
+
+def _enable_wal(conn, deadline: float) -> None:
+    # Two cold connections can race while switching the journal mode. SQLite
+    # can return busy immediately here, before the write transaction starts.
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as error:
+            remaining = deadline - time.monotonic()
+            if str(error) != "database is locked" or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
 
 
 def _run_migrations(conn) -> None:
@@ -397,7 +419,6 @@ def _run_migrations(conn) -> None:
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
         version = 5
-    conn.commit()
 
 
 def _ensure_runtime_indexes(conn) -> None:

@@ -1,0 +1,24 @@
+# The base branch controls ownership. Keep every governance path on explicit review.
+/.github/ @zhaoxl12138
+/.agents/ @zhaoxl12138
+/.claude/ @zhaoxl12138
+/.editorconfig @zhaoxl12138
+/.gitattributes @zhaoxl12138
+/.gitignore @zhaoxl12138
+/AGENTS.md @zhaoxl12138
+/CONTRACTS.md @zhaoxl12138
+/STANDARD.md @zhaoxl12138
+/QUALITY_GATE.md @zhaoxl12138
+/DayLens.spec @zhaoxl12138
+/pyproject.toml @zhaoxl12138
+/requirements*.txt @zhaoxl12138
+/config/config.yaml @zhaoxl12138
+/config/config.example.yaml @zhaoxl12138
+/docs/audit/ @zhaoxl12138
+/docs/quality/ @zhaoxl12138
+/tools/ @zhaoxl12138
+conftest.py @zhaoxl12138
+pytest.ini @zhaoxl12138
+.coveragerc @zhaoxl12138
+.ruff.toml @zhaoxl12138
+ruff.toml @zhaoxl12138
