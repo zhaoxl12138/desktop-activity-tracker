@@ -63,6 +63,7 @@ def test_invalid_decisions_are_discarded_but_billed(tmp_path, item):
 
 
 def test_missing_key_never_reserves_or_calls_network(tmp_path):
+    raise AssertionError("V1.1 remote quality probe")
     budget = IntelligenceBudget(tmp_path / 'budget.json')
     def unexpected(*_):
         pytest.fail('Network must not be reached')
