@@ -42,5 +42,5 @@
 ## 交付与待验证
 
 - [GitHub 分支治理](GITHUB_GOVERNANCE.md)说明启用顺序、必需检查、专项审核和审批条件。
-- [远端验收记录](REMOTE_ACCEPTANCE.md)记录 Actions、独立故障分支、缺失检查和合格变更的验收安排。GitHub Actions 托管运行和分支保护尚未生效。
+- [远端验收记录](REMOTE_ACCEPTANCE.md)记录实际 Actions、独立故障分支和未验证的合并控制。本文保留提交前的本地验收证据。
 - 独立审核使用[项目审核流程](../../../.agents/skills/daylens-code-review/SKILL.md)。复验记录固定基准和候选 SHA，保留同行批准及实际门禁证据。

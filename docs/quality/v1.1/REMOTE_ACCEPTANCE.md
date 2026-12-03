@@ -1,15 +1,53 @@
-# 远程 Actions 与门禁验收记录
+# DayLens V1.1 远端质量验收记录
 
-截至 2026 年 12 月 2 日，远端运行、配置和故障注入均待人工确认。记录表中的空白由实际 GitHub 运行补充。
+2026 年 12 月 3 日完成首轮 GitHub 托管 Windows 验收。**远端工作流和四种故障辨识已验证，候选质量门禁未通过。** 并发数据库迁移在完整测试中出现错误。PR 保持草稿，分支保护和合并仍待人工批准。
 
-| 场景 | 安排与预期 | 需记录的远端证据 | 状态 |
+## 候选与运行证据
+
+| 项目 | 记录 |
+| --- | --- |
+| 发布范围 | 21 个质量工程文件。核对了暂存树和工作区内容。业务源码、配置、历史审核、用户数据和构建产物均未进入提交。 |
+| 基准 | `main` 的 `19c0e25f60b1ddf967921924e20c1e40e904ff9d`。保留原始基线和阈值。 |
+| 候选 | `quality/v1.1` 的 `d2114b5be14d2c2a52f70dbf7e0f565b9561e835`。[草稿 PR #2](https://github.com/zhaoxl12138/desktop-activity-tracker/pull/2) |
+| GitHub 实际检出 | PR 合成提交 `d28d5670e00f07f6b4df9ad0d30062ac39de4194`，干净检出。它的树 `873570eaa442415ae10f7109ebbe9b3c3108f6d4` 与已复核候选树一致。 |
+| 工作流 | `Windows quality gate` 成功校验路径、Python 归档和两套依赖锁。检测步骤失败，产物归档成功。[Actions 运行](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006458380) · [JSON 产物](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006458380/artifacts/15672676764) |
+
+下载了本记录引用的五份 JSON 归档，逐份与 GitHub 提供的 SHA-256 比对。候选产物的 ZIP 摘要为 `5af26732f105d5d79c2f39b21e1c2edd032224e79c7c38feef6c9a9a55d4c42d`。归档保留期为 30 天。
+
+### 本地与远端对比
+
+| 指标 | 最终本地验收 | 托管 Windows | 对比 |
 | --- | --- | --- | --- |
-| 首次治理 PR | `quality/v1.1` 相对 `19c0e25`，完整 Windows 质量检测通过 | PR、基准和候选 SHA、工作流、JSON artifact、双端环境与指标差异 | 待执行 |
-| 失败测试 | 独立探针 PR 注入可重复的断言失败，报告出现 `pytest`，核心选择器另触发 `contract` | PR、运行、退出码、GitHub 拒绝合并状态 | 待执行 |
-| 架构违规 | 独立探针提交增加一条不符合分层的导入，报告出现 `architecture` | 导入位置、运行、拒绝合并状态 | 待执行 |
-| 覆盖率退化 | 添加无测试的可执行分支，报告出现 `changed_coverage` | 决策行、覆盖分母、运行、拒绝合并状态 | 待执行 |
-| 基线改动 | 独立探针 PR 只改变基线文件格式，代码所有者审批被要求且报告出现 `baseline_modified` | 原文件哈希、PR、运行、代码所有者请求、拒绝合并状态 | 待执行 |
-| 缺少必需检查 | 独立探针 PR 只改无业务文档，使该次工作流按 GitHub 的跳过机制不产出检查。必需检查保持等待 | PR、候选 SHA 的检查列表、GitHub 拒绝合并状态 | 待执行 |
-| 合格变更 | 独立的无害候选运行通过并取得独立批准，可由人工按正常流程合并或记录平台允许合并的证据 | 独立审批、检查成功、合并状态及 SHA | 待执行 |
+| 环境 | Windows x64 `10.0.19045` | Windows x64 `10.0.20348` | 均为 Python 3.12.14、SQLite 3.53.1、Qt offscreen、pytest 9.2.0、coverage.py 7.18.0、Ruff 0.15.2、Radon 6.0.1。 |
+| 用例 | 1,555 通过 | 1,554 通过，1 失败 | 两次均收集 1,555 项，0 跳过。远端第 `shard-05` 组返回 1。 |
+| 应用行覆盖率 | 18,535 / 22,092，83.8991% | 18,543 / 22,092，83.9354% | 远端比本地高 0.0363 个百分点。 |
+| 应用分支覆盖率 | 4,446 / 6,206，71.6403% | 4,452 / 6,206，71.7370% | 远端比本地高 0.0967 个百分点。 |
+| 依赖关系 | 133 模块、439 条边、4 条既有违规 | 相同 | 无新架构违规。 |
+| 核心契约 | 10 条通过 | 10 条通过 | 契约选择器通过，全量套件仍捕获并发迁移失败。 |
+| 重复率与依赖公告 | 0.655%，25 个锁定包无公告匹配 | 相同 | 托管执行确认依赖锁可用。 |
 
-每个探针从已受保护的最新 `main` 建立独立分支，使用合成数据，一次只引入一个故障。验收人员记录同一候选上的作业结果和 GitHub 合并阻断原因。负向 PR 完成取证后关闭，`main` 保持干净。运行报告归档 30 天，长期记录保存 GitHub 链接、SHA、环境和结论。涉及仓库权限、规则、实际合并的操作按人工授权执行。[GitHub 跳过工作流说明](https://docs.github.com/en/actions/managing-workflow-runs-and-deployments/managing-workflow-runs/skipping-workflow-runs)
+远端相对原基线的行覆盖率与分支覆盖率变化分别为 -0.0950 和 -0.3545 个百分点，均在原有门禁容差内。候选本身只修改工程治理文件，增量应用行和分支没有分母，本次仍执行了全项目覆盖率与核心模块对比。失败门禁为 `pytest`。
+
+## 独立远端故障探针
+
+每条探针分支从候选开始，各自只增加一个合成改动。四个草稿 PR 均指向仍无治理工作流的原 `main`，现场复用了候选中的 Windows 检查。全部在取证后关闭，均未合并。
+
+| 探针与候选 SHA | 实际 Actions 与归档 | 核对结果 |
+| --- | --- | --- |
+| 失败测试，[PR #4](https://github.com/zhaoxl12138/desktop-activity-tracker/pull/4)，`3fc56b0affc54f5e4bc7eb400e212ea01ffa3c15` | [运行](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006697333) · [产物](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006697333/artifacts/15672612164) | 识别注入的合成断言，触发 `pytest` 与 `DL-AI-01` 契约失败。该运行还出现并发数据库迁移错误。 |
+| 架构违规，[PR #5](https://github.com/zhaoxl12138/desktop-activity-tracker/pull/5)，`c471407453dba10ba7f85f9b5c5b6bfe4d6039cf` | [运行](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006708096) · [产物](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006708096/artifacts/15671218631) | 触发 `repository-upper-layer`，定位到仓储层探针第 1 行。另有探针文件覆盖率失败及真实并发导出测试错误。 |
+| 覆盖率退化，[PR #3](https://github.com/zhaoxl12138/desktop-activity-tracker/pull/3)，`4dc92694b8097b4f15555faa388ce50acf217c5d` | [运行](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006680947) · [产物](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006680947/artifacts/15673516672) | 触发 `changed_coverage`，新增行和分支合计覆盖 0 / 6。该运行还出现并发数据库迁移错误。 |
+| 基线改动，[PR #6](https://github.com/zhaoxl12138/desktop-activity-tracker/pull/6)，`69d4de235dc11fa3fe5ddc9178b6c366e55a11a6` | [运行](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006712041) · [产物](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006712041/artifacts/15671642549) | 仅改变基线空行。远端首次导入摘要校验拒绝该文件，记录 `Initial baseline digest differs from the independently reviewed baseline`，质量工具返回 2，作业失败。 |
+
+## 真实失败与合并建议
+
+- **QE11-R01，P1，并发迁移。** 干净候选和两个探针运行均在 `test_cli_schema_migration_is_safe_when_readers_start_together` 失败。测试以四个线程同步初始化合成 V3 库。`connection_repository.py:359` 先读列清单，`:374` 按该清单执行 `ALTER TABLE`。远端分别出现 `duplicate column name: classification_version` 和 `duplicate column name: engaged_seconds`。证据支持迁移检查与更新之间存在竞争，观察到至少一个调用者失败。真实用户库、实际数据丢失和跨进程影响尚未验证。[候选作业](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006458380/job/143912795235)
+- **QE11-R02，P2，同目标并发导出。** 架构探针运行中的既有 `test_concurrent_selected_target_exports_are_complete` 在 `software_stats_service.py:89` 的 `os.replace` 返回 `WinError 5`。同一 Windows 目标的并发导出存在已观察到的失败。锁的来源以及不同设备上的复现率待确认。[探针作业](https://github.com/zhaoxl12138/desktop-activity-tracker/actions/runs/47006708096/job/143913667445)
+
+建议保持 PR #2 为草稿。业务缺陷的整改与复验需要单独授权。
+
+## 绕过复核与未验证事项
+
+- 初次导入核对固定的基线文件摘要、提交和 Git 树。已有基线时，`quality_check.py:424` 阻断候选修改，比较取自 Git 基准。覆盖豁免、测试收集下滑、跳过项和缺失契约也有独立检查。阈值跟随已审查的质量工具版本。
+- 目前 `main` 没有有效保护。仓库写入者可以绕过 PR，以及在候选治理文件中改动工作流、扫描范围或阈值。未来的合并控制依赖实际启用的分支禁绕过规则、唯一必需检查和基准分支的 CODEOWNERS。普通源代码和测试的逻辑弱化仍需独立审查。[分支保护配置方案](GITHUB_GOVERNANCE.md)
+- 远端红色检查已确认。缺少强制检查时拒绝合并、红色检查不可合并、合格 PR 获独立审批后可合并、禁止直接推送或强推 `main` 均待配置后验收。本次候选门禁未通过。正式发布待验证。
