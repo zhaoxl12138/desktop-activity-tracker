@@ -1,0 +1,103 @@
+name: DayLens quality
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stage_release:
+        description: Build and smoke-test an isolated release candidate
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Windows quality gate
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHONNOUSERSITE: '1'
+      PYTHONPATH: ''
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify Windows checkout paths
+        run: |
+          $paths = git -c core.quotePath=false ls-tree -r --name-only HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $seen = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $reserved = @('conftest.py', 'pyproject.toml', 'pytest.ini', '.coveragerc', 'ruff.toml', '.ruff.toml')
+          foreach ($path in $paths) {
+            $parts = $path.Split('/')
+            if ($reserved -contains $parts[-1] -and $reserved -cnotcontains $parts[-1]) {
+              throw "Use the canonical case for test configuration: $path"
+            }
+            $prefix = ''
+            foreach ($part in $parts) {
+              $prefix += $part
+              if ($seen.ContainsKey($prefix) -and $seen[$prefix] -cne $prefix) {
+                throw "Conflicting checkout paths on Windows: $($seen[$prefix]) and $prefix"
+              }
+              $seen[$prefix] = $prefix
+              $prefix += '/'
+            }
+          }
+      - name: Install the pinned Python runtime
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'daylens-python.tar.gz'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'daylens-python'
+          $venv = Join-Path $env:RUNNER_TEMP 'daylens-quality-venv'
+          $url = 'https://github.com/astral-sh/python-build-standalone/releases/download/20260825/cpython-3.12.14%2B20260825-x86_64-pc-windows-msvc-install_only.tar.gz'
+          Invoke-WebRequest -Uri $url -OutFile $archive -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '15d25c455ea25d6b24d7e58eabdf744fd0db3cfb977934ae08fd2237acd8ccc1') {
+            throw 'Unexpected Python archive checksum'
+          }
+          New-Item -ItemType Directory -Path $unpacked | Out-Null
+          tar.exe -xf $archive -C $unpacked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $unpacked 'python/python.exe') -I -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv 'Scripts/python.exe'
+          & $python -I -c "import platform; assert platform.python_version() == '3.12.14'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "QUALITY_PYTHON=$python" >> $env:GITHUB_ENV
+      - name: Install pinned Windows dependencies
+        run: |
+          & $env:QUALITY_PYTHON -I -m pip --isolated install --require-hashes --only-binary=:all: -r requirements-release-win312.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:QUALITY_PYTHON -I -m pip --isolated install --require-hashes --only-binary=:all: -r requirements-quality-win312.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:QUALITY_PYTHON -I -m pip --isolated check
+      - name: Measure and enforce quality
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          STAGE_RELEASE: ${{ inputs.stage_release }}
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'daylens-quality.json'
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            & $env:QUALITY_PYTHON tools/quality_check.py diff --base $env:PR_BASE --output $output
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:PUSH_BEFORE -match '^[0-9a-f]{40}$' -and $env:PUSH_BEFORE -ne ('0' * 40)) {
+            & $env:QUALITY_PYTHON tools/quality_check.py full --base $env:PUSH_BEFORE --output $output
+          } elseif ($env:STAGE_RELEASE -eq 'true') {
+            & $env:QUALITY_PYTHON tools/quality_check.py release --output $output
+          } else {
+            & $env:QUALITY_PYTHON tools/quality_check.py full --output $output
+          }
+          exit $LASTEXITCODE
+      - name: Upload quality evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: daylens-quality
+          path: ${{ runner.temp }}/daylens-quality.json
+          if-no-files-found: error
+          retention-days: 30

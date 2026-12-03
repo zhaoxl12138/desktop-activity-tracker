@@ -94,11 +94,11 @@ python tools/cleanup_runtime_artifacts.py --apply
 
 ## 开发约定
 
-- 改代码只改 `src/`
+- 业务代码放在 `src/`，回归测试放在 `tests/`，工程工具放在 `tools/`
 - 运行数据只写入 `data/`、`reports/`
 - 不提交 `build/`、`dist/`、`release/`、`DayLens/` 等构建产物
 - 清理历史构建目录统一使用 `tools/cleanup_runtime_artifacts.py`
-- 提交前优先跑自动化测试
+- 提交前按[质量工程使用说明](docs/quality/README.md)核对受影响契约并执行门禁
 
 ## License
 

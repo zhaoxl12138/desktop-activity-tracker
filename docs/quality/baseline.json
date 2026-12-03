@@ -1,0 +1,751 @@
+{
+  "schema_version": 1,
+  "mode": "full",
+  "measurement_only": true,
+  "recorded_at_utc": "2026-12-02T13:14:56.816307+00:00",
+  "environment": {
+    "os": "Windows",
+    "version": "10.0.19045",
+    "arch": "AMD64",
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "qt_platform": "offscreen",
+    "tools": {
+      "colorama": "0.4.6",
+      "coverage": "7.18.0",
+      "mando": "0.7.1",
+      "radon": "6.0.1",
+      "ruff": "0.15.2",
+      "six": "1.17.0",
+      "pytest": "9.2.0",
+      "pyside6-essentials": "6.12.0"
+    }
+  },
+  "checks": {
+    "architecture": {
+      "modules": 133,
+      "edges": 439,
+      "issues": {
+        "repository-upper-layer:daylens.repositories.session_repository->daylens.services.classification_semantics": {
+          "rule": "repository-upper-layer",
+          "file": "src/daylens/repositories/session_repository.py",
+          "line": 35,
+          "source": "daylens.repositories.session_repository",
+          "target": "daylens.services.classification_semantics"
+        },
+        "repository-upper-layer:daylens.repositories.stats_repository->daylens.services.classification_semantics": {
+          "rule": "repository-upper-layer",
+          "file": "src/daylens/repositories/stats_repository.py",
+          "line": 18,
+          "source": "daylens.repositories.stats_repository",
+          "target": "daylens.services.classification_semantics"
+        },
+        "service-gui:daylens.services.reliability_smoke->daylens.gui.pages.live_monitor": {
+          "rule": "service-gui",
+          "file": "src/daylens/services/reliability_smoke.py",
+          "line": 9,
+          "source": "daylens.services.reliability_smoke",
+          "target": "daylens.gui.pages.live_monitor"
+        },
+        "service-gui:daylens.services.reliability_smoke->daylens.gui.pages.classification_management": {
+          "rule": "service-gui",
+          "file": "src/daylens/services/reliability_smoke.py",
+          "line": 43,
+          "source": "daylens.services.reliability_smoke",
+          "target": "daylens.gui.pages.classification_management"
+        }
+      }
+    },
+    "static": {
+      "ruff": {
+        "src/daylens/repositories/connection_repository.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/repositories/connection_repository.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            452
+          ]
+        },
+        "src/daylens/repositories/session_repository.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/repositories/session_repository.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            86
+          ]
+        },
+        "src/daylens/repositories/stats_repository.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/repositories/stats_repository.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            38,
+            435,
+            448,
+            800,
+            879
+          ]
+        },
+        "src/daylens/services/ai_classification_backfill_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/services/ai_classification_backfill_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            136
+          ]
+        },
+        "src/daylens/services/classification_correction_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/services/classification_correction_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            216
+          ]
+        },
+        "src/daylens/services/classification_state_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/services/classification_state_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            75,
+            140
+          ]
+        },
+        "src/daylens/services/data_quality_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/services/data_quality_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            49,
+            206,
+            270,
+            277
+          ]
+        },
+        "src/daylens/services/historical_category_repair_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "src/daylens/services/historical_category_repair_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            65,
+            84,
+            213
+          ]
+        },
+        "tests/test_dashboard_history_cache.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "tests/test_dashboard_history_cache.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            37
+          ]
+        },
+        "tests/test_day_activity_service.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "tests/test_day_activity_service.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            217
+          ]
+        },
+        "tests/test_report_preview.py:S608:Possible SQL injection vector through string-based query construction": {
+          "file": "tests/test_report_preview.py",
+          "code": "S608",
+          "message": "Possible SQL injection vector through string-based query construction",
+          "lines": [
+            454
+          ]
+        }
+      },
+      "complexity": {
+        "functions": 1546,
+        "max": 89,
+        "mean": 5.458,
+        "over_20": {
+          "src/daylens/classifier.py:Classifier.classify": 30,
+          "src/daylens/gui/main_window.py:MainWindow._check_recording_health": 21,
+          "src/daylens/gui/main_window.py:MainWindow._on_background_task_completed": 29,
+          "src/daylens/gui/pages/category_stats.py:CategoryStatsPage._apply_summary": 21,
+          "src/daylens/gui/pages/daily_goals.py:DailyGoalsPage._render": 28,
+          "src/daylens/gui/pages/live_monitor.py:LiveMonitorPage.on_sample_updated": 29,
+          "src/daylens/gui/pages/rule_config.py:RuleConfigPage._refresh_applications": 22,
+          "src/daylens/gui/pages/task_chain_detail.py:TaskChainPage._action": 24,
+          "src/daylens/gui/pages/task_chain_detail.py:TaskChainPage.set_ai_suggestions": 21,
+          "src/daylens/gui/pages/today_overview.py:TodayOverviewPage._apply_snapshot": 32,
+          "src/daylens/gui/widgets/dashboard_widgets.py:_TrendCanvas.set_series": 22,
+          "src/daylens/gui/widgets/day_activity_category_timeline.py:DayActivityCategoryTimeline.set_model": 25,
+          "src/daylens/gui/worker.py:RecordingWorker._cleanup": 24,
+          "src/daylens/gui/worker.py:RecordingWorker.run": 26,
+          "src/daylens/repositories/settings_repository.py:apply_custom_rules": 39,
+          "src/daylens/repositories/settings_repository.py:merge_discovered_rules": 23,
+          "src/daylens/repositories/stats_repository.py:_aggregate_mixed_history": 22,
+          "src/daylens/services/ai_classification_backfill_service.py:apply_ai_classification_backfill": 30,
+          "src/daylens/services/classification_correction_service.py:apply_classification_correction": 31,
+          "src/daylens/services/classification_correction_service.py:move_process_rule": 24,
+          "src/daylens/services/command_handlers.py:handle_start": 26,
+          "src/daylens/services/daily_goal_service.py:_valid_goal": 25,
+          "src/daylens/services/daily_goal_service.py:evaluate_day": 30,
+          "src/daylens/services/daily_observation.py:candidate_observations": 37,
+          "src/daylens/services/dashboard_service.py:_build_seven_day_rhythm": 28,
+          "src/daylens/services/dashboard_service.py:_build_thirty_day_rhythm": 29,
+          "src/daylens/services/dashboard_service.py:_build_today_rhythm": 55,
+          "src/daylens/services/dashboard_service.py:_interruption_source": 21,
+          "src/daylens/services/dashboard_service.py:_load_today_snapshot": 62,
+          "src/daylens/services/dashboard_service.py:build_daily_goals": 31,
+          "src/daylens/services/dashboard_service.py:build_rhythm_snapshot": 46,
+          "src/daylens/services/dashboard_service.py:build_work_episode_rows": 36,
+          "src/daylens/services/data_quality_service.py:inspect_data_quality": 21,
+          "src/daylens/services/day_activity_service.py:build_day_activity": 67,
+          "src/daylens/services/insights_service.py:build_workflow_candidate": 22,
+          "src/daylens/services/intelligence_budget.py:IntelligenceBudget.reserve": 23,
+          "src/daylens/services/intelligence_report_schedule.py:_run": 36,
+          "src/daylens/services/intelligence_report_service.py:generate_budget_review": 30,
+          "src/daylens/services/intelligence_reviews.py:IntelligenceReviews.generate": 45,
+          "src/daylens/services/intelligence_scheduler.py:IntelligenceScheduler.observe": 23,
+          "src/daylens/services/intelligence_scheduler.py:IntelligenceScheduler.process_pending": 26,
+          "src/daylens/services/report_finalization.py:approve_report_candidate": 27,
+          "src/daylens/services/report_finalization.py:close_recorded_periods": 28,
+          "src/daylens/services/report_preview_service.py:summary_status": 44,
+          "src/daylens/services/report_v2_renderer.py:render_report": 41,
+          "src/daylens/services/report_v2_service.py:build_context": 30,
+          "src/daylens/services/task_decision_service.py:TaskDecisionStore.apply": 22,
+          "src/daylens/services/task_grouping_service.py:build_task_analysis": 86,
+          "src/daylens/services/task_insights_service.py:_decorate_and_combine": 52,
+          "src/daylens/services/task_insights_service.py:load_task_day": 21,
+          "src/daylens/services/task_intelligence_service.py:_validate": 38,
+          "src/daylens/services/task_intelligence_service.py:prepare_task_payload": 21,
+          "src/daylens/services/trusted_metrics_service.py:assess_range": 70,
+          "src/daylens/session_tracker.py:SessionTracker._make_snapshot": 33,
+          "src/daylens/session_tracker.py:SessionTracker._tick_current": 22,
+          "src/daylens/session_tracker.py:SessionTracker.tick": 89,
+          "src/daylens/timeline.py:build_timeline": 22,
+          "src/daylens/timeline.py:generate_one_line_review": 32
+        }
+      }
+    },
+    "tests": {
+      "collected": 1552,
+      "not_run": 0,
+      "passed": 1552,
+      "failed": 0,
+      "skipped": 0,
+      "errors": 0,
+      "collection_errors": [],
+      "skipped_cases": [],
+      "exit_code": 0
+    },
+    "contracts": {
+      "DL-TIME-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_command_handlers_recording.py::test_cli_sustained_sampling_overruns_still_produce_trusted_time": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_session_tracker_policies.py::test_clock_rollback_closes_at_last_observation": {
+            "cases": 3,
+            "passed": 3
+          }
+        },
+        "risk": "P1"
+      },
+      "DL-DATA-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_session_runtime_service.py::test_persist_session_replay_uses_session_id_as_idempotency_key": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_classification_correction_service.py::test_correction_recovers_journal_according_to_database_commit": {
+            "cases": 2,
+            "passed": 2
+          }
+        },
+        "risk": "P0"
+      },
+      "DL-CLASS-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_classifier_integrity.py::test_equivalent_rule_order_and_duplicates_classify_with_stable_priority": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_session_runtime_service.py::test_rewrite_updates_title_and_counters_but_keeps_explicit_correction": {
+            "cases": 6,
+            "passed": 6
+          }
+        },
+        "risk": "P1"
+      },
+      "DL-AI-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_intelligence_client.py::test_missing_key_never_reserves_or_calls_network": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_intelligence_client.py::test_timeout_is_not_retried_and_secret_is_not_exposed": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_intelligence_client.py::test_truncated_response_cannot_be_accepted": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P1"
+      },
+      "DL-PRIV-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_intelligence_client.py::test_privacy_change_after_budget_reservation_blocks_transport": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_intelligence_scheduler.py::test_ai_context_contains_only_recent_redacted_titles_from_same_app": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_intelligence_credentials.py::test_windows_roundtrip_uses_isolated_temporary_target": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P0"
+      },
+      "DL-REPORT-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_report_publication_regressions.py::test_external_editor_update_during_report_generation_is_preserved": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_report_publication_regressions.py::test_goal_assignment_only_invalidates_current_report_and_refreshes_completed_report": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_report_atomic_writes.py::test_atomic_report_write_keeps_previous_file_when_replace_fails": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P1"
+      },
+      "DL-EXIT-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_gui_shutdown.py::test_safe_shutdown_rejects_joined_worker_with_volatile_pending_sessions": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_gui_shutdown.py::test_main_window_quit_timeout_does_not_quit_or_discard_worker": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_command_handlers_recording.py::test_cli_shutdown_persistent_failure_spools_then_closes": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P0"
+      },
+      "DL-RECOVER-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_session_recovery_service.py::test_recovery_spool_keeps_file_until_every_replay_succeeds": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_backup_service.py::test_backup_replays_committed_sqlite_and_json_before_renaming_database": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_backup_service.py::test_daily_backup_tracks_source_and_skips_unpublished_update_backup": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P0"
+      },
+      "DL-COMPAT-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_database_migrations.py::test_v3_activity_sessions_migration_preserves_rows_and_is_idempotent": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_database_migrations.py::test_v1_custom_rules_migration_adds_title_patterns_without_losing_rows": {
+            "cases": 1,
+            "passed": 1
+          },
+          "tests/test_session_recovery_service.py::test_recovery_spool_loads_version_1_with_legacy_metric_defaults": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P0"
+      },
+      "DL-REL-01": {
+        "status": "passed",
+        "tests": {
+          "tests/test_build_release_script.py::test_deploy_preserves_old_release_on_failed_candidate": {
+            "cases": 2,
+            "passed": 2
+          },
+          "tests/test_build_release_script.py::test_runtime_validation_rejects_machine_configuration": {
+            "cases": 1,
+            "passed": 1
+          }
+        },
+        "risk": "P0"
+      }
+    },
+    "coverage": {
+      "whole": {
+        "lines": 22092,
+        "covered_lines": 18564,
+        "line_percent": 84.0304,
+        "branches": 6206,
+        "covered_branches": 4474,
+        "branch_percent": 72.0915
+      },
+      "core": {
+        "src/daylens/classifier.py": {
+          "lines": 141,
+          "covered_lines": 129,
+          "line_percent": 91.4894,
+          "branches": 64,
+          "covered_branches": 54,
+          "branch_percent": 84.375
+        },
+        "src/daylens/gui/worker.py": {
+          "lines": 562,
+          "covered_lines": 495,
+          "line_percent": 88.0783,
+          "branches": 164,
+          "covered_branches": 132,
+          "branch_percent": 80.4878
+        },
+        "src/daylens/repositories/connection_repository.py": {
+          "lines": 195,
+          "covered_lines": 175,
+          "line_percent": 89.7436,
+          "branches": 64,
+          "covered_branches": 50,
+          "branch_percent": 78.125
+        },
+        "src/daylens/repositories/session_repository.py": {
+          "lines": 21,
+          "covered_lines": 21,
+          "line_percent": 100.0,
+          "branches": 0,
+          "covered_branches": 0,
+          "branch_percent": null
+        },
+        "src/daylens/services/backup_service.py": {
+          "lines": 179,
+          "covered_lines": 166,
+          "line_percent": 92.7374,
+          "branches": 60,
+          "covered_branches": 49,
+          "branch_percent": 81.6667
+        },
+        "src/daylens/services/classification_correction_service.py": {
+          "lines": 111,
+          "covered_lines": 99,
+          "line_percent": 89.1892,
+          "branches": 28,
+          "covered_branches": 21,
+          "branch_percent": 75.0
+        },
+        "src/daylens/services/classification_semantics.py": {
+          "lines": 23,
+          "covered_lines": 23,
+          "line_percent": 100.0,
+          "branches": 8,
+          "covered_branches": 8,
+          "branch_percent": 100.0
+        },
+        "src/daylens/services/command_handlers.py": {
+          "lines": 200,
+          "covered_lines": 166,
+          "line_percent": 83.0,
+          "branches": 52,
+          "covered_branches": 35,
+          "branch_percent": 67.3077
+        },
+        "src/daylens/services/gui_shutdown_service.py": {
+          "lines": 48,
+          "covered_lines": 41,
+          "line_percent": 85.4167,
+          "branches": 16,
+          "covered_branches": 11,
+          "branch_percent": 68.75
+        },
+        "src/daylens/services/intelligence_client.py": {
+          "lines": 112,
+          "covered_lines": 73,
+          "line_percent": 65.1786,
+          "branches": 40,
+          "covered_branches": 20,
+          "branch_percent": 50.0
+        },
+        "src/daylens/services/intelligence_credentials.py": {
+          "lines": 25,
+          "covered_lines": 21,
+          "line_percent": 84.0,
+          "branches": 4,
+          "covered_branches": 2,
+          "branch_percent": 50.0
+        },
+        "src/daylens/services/intelligence_privacy.py": {
+          "lines": 37,
+          "covered_lines": 35,
+          "line_percent": 94.5946,
+          "branches": 18,
+          "covered_branches": 17,
+          "branch_percent": 94.4444
+        },
+        "src/daylens/services/intelligence_scheduler.py": {
+          "lines": 283,
+          "covered_lines": 249,
+          "line_percent": 87.9859,
+          "branches": 80,
+          "covered_branches": 61,
+          "branch_percent": 76.25
+        },
+        "src/daylens/services/report_finalization.py": {
+          "lines": 200,
+          "covered_lines": 139,
+          "line_percent": 69.5,
+          "branches": 74,
+          "covered_branches": 38,
+          "branch_percent": 51.3514
+        },
+        "src/daylens/services/report_goal_evidence.py": {
+          "lines": 68,
+          "covered_lines": 60,
+          "line_percent": 88.2353,
+          "branches": 16,
+          "covered_branches": 11,
+          "branch_percent": 68.75
+        },
+        "src/daylens/services/reports_service.py": {
+          "lines": 246,
+          "covered_lines": 213,
+          "line_percent": 86.5854,
+          "branches": 56,
+          "covered_branches": 45,
+          "branch_percent": 80.3571
+        },
+        "src/daylens/services/session_recovery_service.py": {
+          "lines": 104,
+          "covered_lines": 91,
+          "line_percent": 87.5,
+          "branches": 34,
+          "covered_branches": 25,
+          "branch_percent": 73.5294
+        },
+        "src/daylens/services/session_runtime_service.py": {
+          "lines": 29,
+          "covered_lines": 24,
+          "line_percent": 82.7586,
+          "branches": 6,
+          "covered_branches": 5,
+          "branch_percent": 83.3333
+        },
+        "src/daylens/session_tracker.py": {
+          "lines": 785,
+          "covered_lines": 744,
+          "line_percent": 94.7771,
+          "branches": 266,
+          "covered_branches": 239,
+          "branch_percent": 89.8496
+        }
+      },
+      "missing_core": [],
+      "changed": {
+        "covered": 0,
+        "total": 0,
+        "percent": null,
+        "executed_lines": 0,
+        "executed_branches": 0,
+        "missing_lines": 0,
+        "missing_branches": 0
+      }
+    },
+    "duplication": {
+      "whole": {
+        "duplicate_lines": 212,
+        "token_lines": 32364,
+        "percent": 0.655
+      },
+      "changed": {
+        "duplicate_lines": 0,
+        "token_lines": 0,
+        "percent": null
+      }
+    },
+    "security": {
+      "provider": "PyPI release JSON advisories",
+      "packages": [
+        {
+          "name": "altgraph",
+          "version": "0.17.5",
+          "findings": []
+        },
+        {
+          "name": "comtypes",
+          "version": "1.5.0",
+          "findings": []
+        },
+        {
+          "name": "packaging",
+          "version": "26.4",
+          "findings": []
+        },
+        {
+          "name": "pefile",
+          "version": "2024.8.26",
+          "findings": []
+        },
+        {
+          "name": "psutil",
+          "version": "7.2.2",
+          "findings": []
+        },
+        {
+          "name": "pycaw",
+          "version": "20260927",
+          "findings": []
+        },
+        {
+          "name": "PyInstaller",
+          "version": "6.22.3",
+          "findings": []
+        },
+        {
+          "name": "pyinstaller-hooks-contrib",
+          "version": "2026.10",
+          "findings": []
+        },
+        {
+          "name": "pynput",
+          "version": "1.8.2",
+          "findings": []
+        },
+        {
+          "name": "PySide6-Essentials",
+          "version": "6.12.0",
+          "findings": []
+        },
+        {
+          "name": "pywin32",
+          "version": "312",
+          "findings": []
+        },
+        {
+          "name": "pywin32-ctypes",
+          "version": "0.2.3",
+          "findings": []
+        },
+        {
+          "name": "PyYAML",
+          "version": "6.0.4",
+          "findings": []
+        },
+        {
+          "name": "setuptools",
+          "version": "84.2.1",
+          "findings": []
+        },
+        {
+          "name": "shiboken6",
+          "version": "6.12.0",
+          "findings": []
+        },
+        {
+          "name": "six",
+          "version": "1.17.0",
+          "findings": []
+        }
+      ]
+    },
+    "performance": {
+      "snapshot_s": 0.44,
+      "render_s": 0.084,
+      "cold_preview_s": 0.0114,
+      "warm_preview_s": 0.0002,
+      "bytes": 992214.0,
+      "gui_heartbeat": 6.0,
+      "source_seconds": 50000.0,
+      "synthetic_sessions": 10000
+    }
+  },
+  "violations": [],
+  "unverified": [],
+  "git": {
+    "commit": "19c0e25f60b1ddf967921924e20c1e40e904ff9d",
+    "tree": "3f113569163eab4db46d535b3747ac5bdbadf643",
+    "dirty": false
+  },
+  "change": {
+    "base": null,
+    "paths": []
+  },
+  "impacted_contracts": [],
+  "inputs": {
+    "files": 722,
+    "sha256": "e3b64a4493aaa290d7e2be0ba4cda92dd7406f00548b373ccd893aeb21c0e077",
+    "normalized_text": "LF",
+    "factory_config": {
+      "origin": "committed factory configuration",
+      "sha256": "e691db25b5b78d2577954b894a09447155e11adea8d8643f3556e96fe8f75a65"
+    }
+  },
+  "status": "measured",
+  "exit_code": 0,
+  "review_scope": {
+    "application": "src/",
+    "static": [
+      "src/",
+      "tests/",
+      "tools/",
+      "scripts/"
+    ],
+    "coverage": "pytest / coverage.py, branch mode",
+    "configuration": "Git-tracked factory defaults, isolated copies"
+  },
+  "known_defects": {
+    "open_confirmed_p0_p1_from_remediation_review": 0,
+    "source": "docs/audit/09_REMEDIATION_VERIFICATION.md",
+    "current_static_findings_require_triage": true,
+    "technical_debt": [
+      "Four baseline import edges",
+      "Existing complexity above 20",
+      "Existing Ruff diagnostics and token duplicates"
+    ]
+  },
+  "known_unverified": [
+    {
+      "scope": "Native DLL vulnerability coverage, icon rights and complete transitive license obligations",
+      "evidence": "PyPI release advisories cover pinned Python distributions only"
+    },
+    {
+      "scope": "Physical Windows suspend/resume and clock adjustment",
+      "evidence": "Synthetic sampling and clock regression tests only"
+    },
+    {
+      "scope": "Live phone receiver, registered Windows task, user profile and actual upgrade",
+      "evidence": "User data and production endpoints are excluded"
+    },
+    {
+      "scope": "GitHub-hosted runner and repository branch protection",
+      "evidence": "Defined by workflow, requires activation and remote verification"
+    },
+    {
+      "scope": "SonarQube metrics and large user histories",
+      "evidence": "Local token metric and 10,000 synthetic sessions"
+    }
+  ]
+}
