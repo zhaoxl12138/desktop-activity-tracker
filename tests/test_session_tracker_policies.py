@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
 
-from daylens.session_tracker import ActivitySession, SessionTracker
+from daylens.session_tracker import ActivitySession, AttentionRewriteBackpressure, SessionTracker
 
 
 class MappingClassifier:
@@ -558,12 +560,12 @@ def test_session_threshold_preserves_prior_flush_and_filters_recovery_tails():
     clock.now = 1
     tracker.tick(0, window)
     assert not flushed
-    assert tracker.recovery_tail is None
+    assert tracker.recovery_sessions() == ()
 
     clock.now = 2
     tracker.tick(0, window)
     assert len(flushed) == 1
-    recovery = tracker.recovery_tail
+    recovery, = tracker.recovery_sessions()
     assert recovery.duration_seconds == 2
     assert recovery is not tracker.current_session
 
@@ -818,16 +820,19 @@ def test_classifier_version_change_preserves_and_clears_pending_counters():
     )
 
     assert replaced is True
-    assert len(ended) == 1
-    assert ended[0].duration_seconds == expected_duration
-    _assert_attention_conserved(ended[0])
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe"]
+    assert [item.duration_seconds for item in ended] == [1, 1]
+    assert sum(item.duration_seconds for item in ended) == expected_duration
+    for item in ended:
+        assert item.classification_version == "rules-old"
+        _assert_attention_conserved(item)
     assert tracker.current_session is None
     assert tracker._pending_switch is None
     assert tracker.classification_version == "rules-new"
 
 
 def test_failed_classifier_boundary_keeps_old_version_and_pending_state():
-    persist_results = iter([False, True])
+    persist_results = iter([False, True, True])
     persist_attempts = []
 
     def persist(session):
@@ -889,7 +894,8 @@ def test_failed_classifier_boundary_keeps_old_version_and_pending_state():
     ) == old_counters
 
     assert tracker.replace_classifier(replacement_classifier) is True
-    assert len(persist_attempts) == 2
+    assert [item.process_name for item in persist_attempts] == ["Code.exe", "Code.exe", "Chat.exe"]
+    assert persist_attempts[0].session_id == persist_attempts[1].session_id
     assert tracker.current_session is None
     assert tracker._pending_switch is None
     assert tracker.classification_version == "rules-new"
@@ -2032,7 +2038,7 @@ def test_non_video_grace_interrupts_silent_video_streak_when_cancelled():
 
     tracker.tick(0, video)
 
-    assert ended == []
+    assert [item.process_name for item in ended] == ["VLC.exe", "Chat.exe"]
     assert tracker.current_session is not None
     assert tracker.current_session.category_key == "video"
     assert tracker._pending_switch is None
@@ -2082,11 +2088,122 @@ def test_immediate_entertainment_switch_conserves_abandoned_grace_counters():
 
     tracker.tick(0, video)
 
-    assert len(ended) == 1
-    assert ended[0].duration_seconds == old_duration + pending_seconds
-    _assert_attention_conserved(ended[0])
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe"]
+    assert [item.duration_seconds for item in ended] == [old_duration, pending_seconds]
+    for item in ended:
+        _assert_attention_conserved(item)
     assert tracker.current_session.process_name == "VLC.exe"
     assert tracker._pending_switch is None
+
+
+def test_live_cross_domain_switch_shows_and_persists_each_foreground_app(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    from daylens.app_paths import AppPaths
+    from daylens.gui.pages.live_monitor import LiveMonitorPage
+    from daylens.services.session_runtime_service import SessionRuntimeStore
+    from daylens.utils import fmt_seconds
+
+    class FixedClock(datetime):
+        instant = datetime(2026, 12, 7, 12)
+
+        @classmethod
+        def now(cls):
+            return cls.instant
+
+    monkeypatch.setattr("daylens.session_tracker.datetime", FixedClock)
+    paths = AppPaths.from_database(tmp_path / "usage.db")
+    store = SessionRuntimeStore(str(paths.database))
+    tracker = SessionTracker(
+        {"tracker": {"sample_interval_seconds": 1, "min_session_seconds": 1}},
+        MappingClassifier(),
+        on_session_end=store.persist_session,
+    )
+    app = QApplication.instance() or QApplication([])
+    page = LiveMonitorPage(paths=paths)
+
+    def foreground(process, seconds):
+        for _ in range(seconds):
+            FixedClock.instant += timedelta(seconds=1)
+            tracker.mark_user_active()
+            sample = tracker.tick(0, {"process_name": process, "window_title": process})
+        page.on_sample_updated(sample)
+        assert page.lbl_process.text() == process
+        assert page.lbl_duration.text() == fmt_seconds(seconds)
+        assert page.lbl_effective.text() == fmt_seconds(seconds)
+        assert page.table.item(0, 1).text() == process
+        return sample
+
+    try:
+        editor = foreground("Code.exe", 20)
+        chat = foreground("Chat.exe", 1)
+        assert chat["pending_switch_domain"] == "social"
+        assert tracker.current_session.session_id == editor["session_id"]
+        assert chat["session_id"] != editor["session_id"]
+        forum = foreground("Forum.exe", 30)
+        assert forum["pending_switch_domain"] is None
+        assert tracker.finish_current("shutdown")
+        with closing(sqlite3.connect(paths.database)) as conn:
+            rows = conn.execute(
+                "SELECT session_id, process_name, duration_seconds, effective_seconds "
+                "FROM activity_sessions ORDER BY start_time"
+            ).fetchall()
+        assert rows == [
+            (editor["session_id"], "Code.exe", 20, 20),
+            (chat["session_id"], "Chat.exe", 1, 1),
+            (forum["session_id"], "Forum.exe", 30, 30),
+        ]
+    finally:
+        store.close()
+        page.close()
+        app.processEvents()
+
+
+def test_return_to_original_app_retries_unsaved_segments_in_order():
+    ended = []
+    blocked_app = "Code.exe"
+
+    def persist(session):
+        if session.process_name == blocked_app:
+            return False
+        ended.append(session)
+        return True
+
+    tracker = SessionTracker(
+        {"tracker": {"sample_interval_seconds": 1, "min_session_seconds": 1}},
+        MappingClassifier(),
+        on_session_end=persist,
+    )
+    for process in ("Code.exe", "Chat.exe", "Forum.exe"):
+        tracker.mark_user_active()
+        tracker.tick(0, {"process_name": process})
+
+    tracker.mark_user_active()
+    tracker.tick(0, {"process_name": "Code.exe"})
+    assert ended == []
+    assert [item.process_name for item in tracker.recovery_sessions()] == ["Code.exe", "Chat.exe", "Forum.exe"]
+
+    blocked_app = "Chat.exe"
+    tracker.mark_user_active()
+    tracker.tick(0, {"process_name": "Code.exe"})
+    assert [item.process_name for item in ended] == ["Code.exe"]
+    assert not tracker.finish_current("shutdown")
+    with pytest.raises(AttentionRewriteBackpressure):
+        tracker.tick(0, {"process_name": "Code.exe"})
+    unsaved = tracker.recovery_sessions()
+    assert [item.process_name for item in unsaved] == ["Chat.exe", "Forum.exe", "Code.exe"]
+    assert all(item.duration_seconds == 1 for item in unsaved)
+
+    blocked_app = "Code.exe"
+    assert not tracker.finish_current("shutdown")
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe", "Forum.exe"]
+    assert [item.session_id for item in tracker.recovery_sessions()] == [unsaved[-1].session_id]
+
+    blocked_app = None
+    assert tracker.finish_current("shutdown")
+    assert tracker.recovery_sessions() == ()
+    assert [item.session_id for item in ended[1:]] == [item.session_id for item in unsaved]
+    assert sum(item.duration_seconds for item in ended) == 4
 
 
 def test_grace_confirmation_waits_when_end_callback_returns_false():
@@ -2140,7 +2257,9 @@ def test_grace_confirmation_waits_when_end_callback_returns_false():
 
 
 def test_cancelled_grace_preserves_all_pending_attention_buckets():
+    ended = []
     tracker = _tracker(idle_threshold=1, passive_threshold=99)
+    tracker._on_session_end = ended.append
     coding = {
         "process_name": "Code.exe",
         "window_title": "main.py",
@@ -2171,18 +2290,23 @@ def test_cancelled_grace_preserves_all_pending_attention_buckets():
     session = tracker.current_session
 
     assert tracker._pending_switch is None
-    assert session.duration_seconds == before + pending_total + 1
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe"]
+    assert [item.duration_seconds for item in ended] == [before, pending_total]
+    assert session.process_name == "Code.exe"
+    assert session.duration_seconds == 1
+    for item in ended:
+        _assert_attention_conserved(item)
     _assert_attention_conserved(session)
 
 
-def test_finish_current_folds_pending_attention_once_when_persistence_retries():
-    persist_results = iter([False, True])
+def test_finish_current_keeps_separate_apps_when_persistence_retries():
+    persist_results = iter([True, False, True])
     attempts = []
 
     def persist(session):
         attempts.append(
             (
-                session.duration_seconds,
+                session.session_id, session.process_name, session.duration_seconds,
                 session.engaged_seconds,
                 session.passive_seconds,
                 session.idle_seconds,
@@ -2225,14 +2349,18 @@ def test_finish_current_folds_pending_attention_once_when_persistence_retries():
     )
 
     assert tracker.finish_current("shutdown") is False
-    assert tracker.current_session is not None
+    assert tracker.current_session is None
     assert tracker._pending_switch is None
-    assert tracker.current_session.duration_seconds == expected_duration
-    _assert_attention_conserved(tracker.current_session)
+    unresolved, = tracker.recovery_sessions()
+    assert unresolved.process_name == "Chat.exe"
+    assert unresolved.session_id == attempts[1][0]
+    _assert_attention_conserved(unresolved)
 
     assert tracker.finish_current("shutdown") is True
-    assert tracker.current_session is None
-    assert attempts[0] == attempts[1]
+    assert tracker.recovery_sessions() == ()
+    assert [item[1] for item in attempts] == ["Code.exe", "Chat.exe", "Chat.exe"]
+    assert attempts[1] == attempts[2]
+    assert attempts[0][2] + attempts[1][2] == expected_duration
 
 
 @pytest.mark.parametrize("boundary", ["cross_day", "system_gap"])
@@ -2269,13 +2397,16 @@ def test_hard_boundary_preserves_pending_attention_counters(boundary):
 
     tracker.tick(0, social)
 
-    assert ended and ended[0].switch_reason == boundary
-    assert ended[0].duration_seconds == expected_duration
-    _assert_attention_conserved(ended[0])
+    assert [item.switch_reason for item in ended] == [boundary, boundary]
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe"]
+    assert [item.duration_seconds for item in ended] == [1, 1]
+    assert sum(item.duration_seconds for item in ended) == expected_duration
+    for item in ended:
+        _assert_attention_conserved(item)
 
 
 @pytest.mark.parametrize("failure_mode", ["return_false", "exception"])
-def test_system_gap_failure_rolls_back_pending_fold_and_retries_once(failure_mode):
+def test_system_gap_failure_keeps_pending_app_and_retries_once(failure_mode):
     attempts = []
     successful_ids = []
 
@@ -2372,8 +2503,9 @@ def test_system_gap_failure_rolls_back_pending_fold_and_retries_once(failure_mod
     assert tracker._pending_switch is None
     assert attempts[0] == attempts[1]
     assert attempts[1][-1] == "system_gap"
-    assert successful_ids == [session.session_id]
-    assert session.duration_seconds == 2
+    assert successful_ids == [session.session_id, pending["session_id"]]
+    assert session.duration_seconds == 1
+    assert attempts[2][0] == 1
     _assert_attention_conserved(session)
 
 

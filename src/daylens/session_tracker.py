@@ -5,6 +5,7 @@ import ctypes
 import re
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
@@ -238,7 +239,9 @@ class SessionTracker:
         self._last_flush_at = self._monotonic_clock()
 
         self._current: ActivitySession | None = None
-        self._pending_switch: dict | None = None  # cross-domain grace period state
+        self._pending_switch: dict | None = None
+        self._grace_segments: list[ActivitySession] = []
+        self._completed_grace: deque[ActivitySession] = deque()
         self._tick_count = 0
         self._last_pid = None
         self._last_process_name = ""
@@ -277,21 +280,19 @@ class SessionTracker:
     def current_session(self) -> ActivitySession | None:
         return self._current
 
-    @property
-    def recovery_tail(self) -> ActivitySession | None:
-        """Preserve unresolved observations that qualify for normal persistence."""
-        if self._current is None:
-            return None
-        session = copy.copy(self._current)
+    def recovery_sessions(self) -> tuple[ActivitySession, ...]:
+        """Snapshot all unresolved application segments for shutdown recovery."""
+        sessions = list(self._completed_grace)
+        if self._current is not None:
+            current = copy.copy(self._current)
+            if self._pending_switch is None:
+                current.end_time = self._close_observed_interval(current)
+            current.switch_reason = current.switch_reason or "shutdown"
+            sessions.append(current)
+        sessions.extend(self._grace_segments)
         if self._pending_switch is not None:
-            self._credit_pending_to_session(
-                session, self._pending_switch, transfer_provisional=False
-            )
-        if not self._should_persist(session):
-            return None
-        session.end_time = self._close_observed_interval(session)
-        session.switch_reason = session.switch_reason or "shutdown"
-        return session
+            sessions.append(self._session_from_pending(self._pending_switch, "shutdown"))
+        return tuple(copy.copy(session) for session in sessions if self._should_persist(session))
 
     def pending_rewrite_sessions(self) -> tuple[ActivitySession, ...]:
         """Return detached rewrite copies for persistence or recovery."""
@@ -326,91 +327,37 @@ class SessionTracker:
             self._rewrite_backpressured = False
 
     def finish_current(self, reason="manual"):
-        """End the current session without starting a replacement session."""
-        if not self._retry_attention_rewrites():
+        """End every open application segment without starting a new one."""
+        if not self._retry_attention_rewrites() or not self._finish_open_session(reason):
             return False
-        if self._current is None:
-            if reason == "paused":
-                self._reset_sample_timing()
-            return True
-        if self._pending_switch is not None:
-            self._credit_pending_to_session(self._current, self._pending_switch)
-            self._pending_switch = None
-        self._current.end_time = self._close_observed_interval(self._current)
-        self._current.switch_reason = reason
-        persisted = self._emit_session()
-        if persisted:
-            self._provisional_attention.clear()
-            self._refresh_rewrite_capacity()
-            if reason == "paused":
-                self._reset_sample_timing()
-        return persisted
+        self._provisional_attention.clear()
+        self._refresh_rewrite_capacity()
+        if reason == "paused":
+            self._reset_sample_timing()
+        return True
 
     def replace_classifier(self, replacement_classifier) -> bool:
-        """Atomically replace rules, splitting sessions when their version changes."""
+        """Keep open segments under the rule version that classified them."""
         if not self._retry_attention_rewrites():
             return False
-        replacement_version = getattr(
-            replacement_classifier,
-            "classification_version",
-            "legacy",
-        )
-        if replacement_version == self.classification_version:
-            self.classifier = replacement_classifier
-            return True
-
-        session = self._current
-        if session is not None:
-            original_state = (
-                session.end_time,
-                session.switch_reason,
-                session.duration_seconds,
-                session.engaged_seconds,
-                session.passive_seconds,
-                session.effective_seconds,
-                session.idle_seconds,
-            )
-            session.end_time = self._close_observed_interval(session)
-            session.switch_reason = "classification_change"
-            pending = self._pending_switch
-            if pending is not None:
-                self._credit_pending_to_session(
-                    session,
-                    pending,
-                    transfer_provisional=False,
-                )
-            try:
-                persisted = self._emit_session()
-            except Exception:
-                (
-                    session.end_time,
-                    session.switch_reason,
-                    session.duration_seconds,
-                    session.engaged_seconds,
-                    session.passive_seconds,
-                    session.effective_seconds,
-                    session.idle_seconds,
-                ) = original_state
-                raise
-            if not persisted:
-                (
-                    session.end_time,
-                    session.switch_reason,
-                    session.duration_seconds,
-                    session.engaged_seconds,
-                    session.passive_seconds,
-                    session.effective_seconds,
-                    session.idle_seconds,
-                ) = original_state
+        replacement_version = getattr(replacement_classifier, "classification_version", "legacy")
+        if replacement_version != self.classification_version:
+            if not self._finish_open_session("classification_change"):
                 return False
-            if pending is not None:
-                self._reassign_provisional_owner(pending, session)
-                self._mark_provisional_persisted(session)
-
-        self._pending_switch = None
         self.classifier = replacement_classifier
         self.classification_version = replacement_version
         return True
+
+    def _finish_open_session(self, reason: str) -> bool:
+        if not self._drain_completed_grace():
+            return False
+        if self._pending_switch is not None:
+            if not self._finish_grace(reason, keep_latest=False):
+                return False
+        elif self._current is not None:
+            if not self._end_current(reason, self._close_observed_interval(self._current)):
+                return False
+        return self._drain_completed_grace()
 
     def mark_user_active(self):
         """Called from pynput keyboard listener (any thread) on keypress.
@@ -616,33 +563,13 @@ class SessionTracker:
         self._idle_corrected = True
         return self._retry_attention_rewrites()
 
-    def _credit_pending_to_session(
-        self,
-        session: ActivitySession,
-        pending: dict,
-        *,
-        transfer_provisional: bool = True,
-    ) -> None:
-        engaged, passive, idle = self._pending_components(pending)
-        session.duration_seconds += engaged + passive + idle
-        session.engaged_seconds += engaged
-        session.passive_seconds += passive
-        session.idle_seconds += idle
-        self._sync_effective(session)
-        if transfer_provisional:
-            self._reassign_provisional_owner(pending, session)
-
     # ── Tick ────────────────────────────────────────────────────────
 
     def tick(self, idle_seconds, win_info):
-        """Account for one foreground observation.
-
-        Session splitting uses activity domains instead of per-window keys:
-          - Same domain (e.g. VS Code → Obsidian) → continues one session
-          - Cross-domain (e.g. coding → video) → 30s grace period, then split
-        """
-
+        """Account for one foreground observation."""
         self._enforce_rewrite_backpressure()
+        if not self._drain_completed_grace():
+            raise AttentionRewriteBackpressure("foreground segments waiting for persistence")
         now = datetime.now()
         date_str = now.strftime("%Y-%m-%d")
 
@@ -670,88 +597,8 @@ class SessionTracker:
             gap_reason = "system_gap"
         elif gap_seconds > sampling_gap_threshold:
             gap_reason = "sampling_gap"
-        if gap_reason is not None:
-            if self._current is not None:
-                gap_session = self._current
-                original_session_state = (
-                    gap_session.end_time,
-                    gap_session.switch_reason,
-                    gap_session.duration_seconds,
-                    gap_session.engaged_seconds,
-                    gap_session.passive_seconds,
-                    gap_session.effective_seconds,
-                    gap_session.idle_seconds,
-                )
-                original_pending = self._pending_switch
-                original_tracker_state = (
-                    self._persistent_idle,
-                    self._idle_corrected,
-                    self._video_silent_idle,
-                    self._awaiting_activity,
-                    self._last_tick_wall_time,
-                )
-                if self._pending_switch is not None:
-                    self._credit_pending_to_session(
-                        gap_session,
-                        self._pending_switch,
-                        transfer_provisional=False,
-                    )
-                    self._pending_switch = None
-                gap_session.end_time = self._close_observed_interval(gap_session)
-                gap_session.switch_reason = gap_reason
-                try:
-                    persisted = self._emit_session()
-                except Exception:
-                    (
-                        gap_session.end_time,
-                        gap_session.switch_reason,
-                        gap_session.duration_seconds,
-                        gap_session.engaged_seconds,
-                        gap_session.passive_seconds,
-                        gap_session.effective_seconds,
-                        gap_session.idle_seconds,
-                    ) = original_session_state
-                    (
-                        self._persistent_idle,
-                        self._idle_corrected,
-                        self._video_silent_idle,
-                        self._awaiting_activity,
-                        self._last_tick_wall_time,
-                    ) = original_tracker_state
-                    self._current = gap_session
-                    self._pending_switch = original_pending
-                    raise
-                if not persisted:
-                    (
-                        gap_session.end_time,
-                        gap_session.switch_reason,
-                        gap_session.duration_seconds,
-                        gap_session.engaged_seconds,
-                        gap_session.passive_seconds,
-                        gap_session.effective_seconds,
-                        gap_session.idle_seconds,
-                    ) = original_session_state
-                    (
-                        self._persistent_idle,
-                        self._idle_corrected,
-                        self._video_silent_idle,
-                        self._awaiting_activity,
-                        self._last_tick_wall_time,
-                    ) = original_tracker_state
-                    self._current = gap_session
-                    self._pending_switch = original_pending
-                    return self._make_snapshot(idle_seconds)
-                if original_pending is not None:
-                    self._reassign_provisional_owner(
-                        original_pending,
-                        gap_session,
-                    )
-                    self._mark_provisional_persisted(gap_session)
-            self._pending_switch = None
-            self._reset_idle_epoch()
-            self._video_silent_idle = 0.0
-            self._awaiting_activity = gap_reason == "system_gap"
-            self._uncredited_seconds = 0.0
+        if gap_reason is not None and not self._finish_observation_gap(gap_reason):
+            return self._make_snapshot(idle_seconds)
         self._last_tick_wall_time = now
         self._last_tick_monotonic = monotonic_now
         if monotonic_now is None:
@@ -872,18 +719,14 @@ class SessionTracker:
                 'day': date_str,
             })
         new_domain = _get_domain(cat_key)
+        if not self._finish_interrupted_grace(date_str, new_domain):
+            return self._make_snapshot(idle_seconds)
 
         if self._current is not None:
             current_domain = _get_domain(self._current.category_key)
 
             # ── Cross-day ──────────────────────────────────────────
             if self._current.date != date_str:
-                if self._pending_switch is not None:
-                    self._credit_pending_to_session(
-                        self._current,
-                        self._pending_switch,
-                    )
-                    self._pending_switch = None
                 self._current.end_time = now
                 self._current.switch_reason = "cross_day"
                 try:
@@ -895,30 +738,15 @@ class SessionTracker:
 
             # ── Cross-domain ───────────────────────────────────────
             elif current_domain != new_domain:
-                switched_immediately = self._handle_cross_domain(
-                    now, date_str, new_domain,
-                    process_name, exe_path, raw_title, norm_title,
-                    cat_key, cat_name, active_rule,
+                self._handle_cross_domain(
+                    now, new_domain, process_name, exe_path, raw_title,
+                    norm_title, cat_key, cat_name, active_rule, idle_seconds, hwnd,
                 )
-                if switched_immediately:
-                    self._tick_current(idle_seconds, now, hwnd)
                 self._maybe_flush()
                 return self._make_snapshot(idle_seconds)
 
             # ── Same domain ────────────────────────────────────────
             else:
-                if self._pending_switch is not None:
-                    cancelled_pending = self._pending_switch
-                    self._credit_pending_to_session(
-                        self._current,
-                        cancelled_pending,
-                    )
-                    self._video_silent_idle = cancelled_pending.get(
-                        "video_silent_idle",
-                        0,
-                    )
-                    self._pending_switch = None
-
                 # A session is an app-level record. Switching from Cursor to
                 # Obsidian (even inside the same work domain) must not rewrite
                 # the original process/title into one long session.
@@ -1011,171 +839,135 @@ class SessionTracker:
 
     # ── Cross-domain grace period ────────────────────────────────────
 
-    def _handle_cross_domain(self, now, date_str, new_domain,
-                             process_name, exe_path, raw_title, norm_title,
-                             cat_key, cat_name, active_rule):
-        """Grace period before confirming a cross-domain session switch.
+    def _finish_observation_gap(self, reason: str) -> bool:
+        if not self._finish_open_session(reason):
+            return False
+        self._reset_idle_epoch()
+        self._video_silent_idle = 0.0
+        self._awaiting_activity = reason == "system_gap"
+        self._uncredited_seconds = 0.0
+        return True
 
-        - First detection → start 30s timer, keep ticking current session.
-        - Same target domain still active → check timer, confirm if expired.
-        - Switched to yet another domain → reset timer to new target.
-        - Each grace-period sample is credited to engaged, passive, or idle
-          using the pending target's category and audio state.
-
-        Entertainment (video/gaming) is exempt from the grace period —
-        the user intentionally opened a video player, no need to wait.
-        """
-        # Entertainment: switch immediately, no grace period
-        if new_domain == "entertainment":
-            p = self._pending_switch
-            if p is None or p.get("domain") != new_domain:
-                if p is not None:
-                    self._credit_pending_to_session(self._current, p)
-                p = {
-                    "domain": new_domain,
-                    "since": now,
-                    "process_name": process_name,
-                    "exe_path": exe_path,
-                    "raw_title": raw_title,
-                    "norm_title": norm_title,
-                    "cat_key": cat_key,
-                    "cat_name": cat_name,
-                    "active_rule": active_rule,
-                    "pid": self._last_pid,
-                    "engaged_during_grace": 0,
-                    "passive_during_grace": 0,
-                    "idle_during_grace": 0,
-                    "video_silent_idle": 0,
-                    "idle_corrected": False,
-                }
-                self._pending_switch = p
-                self._reset_idle_epoch()
-                self._last_cursor_pos = None
-                self._last_kb_state = None
-            else:
-                p.update(
-                    {
-                        "process_name": process_name,
-                        "exe_path": exe_path,
-                        "raw_title": raw_title,
-                        "norm_title": norm_title,
-                        "cat_key": cat_key,
-                        "cat_name": cat_name,
-                        "active_rule": active_rule,
-                        "pid": self._last_pid,
-                    }
-                )
-
-            self._current.end_time = p["since"]
-            self._current.switch_reason = "domain_change"
-            try:
-                persisted = self._emit_session()
-            except Exception:
-                self._tick_grace_current(now)
-                raise
-            if not persisted:
-                self._tick_grace_current(now)
-                return False
-
-            engaged, passive, idle = self._pending_components(p)
-            pending_duration = engaged + passive + idle
-            if pending_duration == 0:
-                self._reset_idle_epoch()
-                self._last_cursor_pos = None
-                self._last_kb_state = None
-            self._video_silent_idle = p.get("video_silent_idle", 0)
-            self._current = ActivitySession(
-                session_id=uuid.uuid4().hex[:12],
-                start_time=p["since"],
-                end_time=now,
-                date=date_str,
-                process_name=p["process_name"],
-                exe_path=p["exe_path"],
-                window_title=p["raw_title"],
-                normalized_title=p["norm_title"],
-                category_key=p["cat_key"],
-                category_name=p["cat_name"],
-                active_rule=p["active_rule"],
-                duration_seconds=pending_duration,
-                effective_seconds=engaged + passive,
-                idle_seconds=idle,
-                initial_title=p["norm_title"],
-                engaged_seconds=engaged,
-                passive_seconds=passive,
-                classification_version=self.classification_version,
-            )
-            self._reassign_provisional_owner(p, self._current)
-            self._pending_switch = None
+    def _finish_interrupted_grace(self, day: str, domain: str) -> bool:
+        if self._current is None or self._pending_switch is None:
             return True
+        if self._current.date != day:
+            return self._finish_grace("cross_day", keep_latest=False)
+        if _get_domain(self._current.category_key) == domain:
+            return self._finish_grace("domain_change", keep_latest=False)
+        return True
 
-        if self._pending_switch is None or self._pending_switch["domain"] != new_domain:
-            if self._pending_switch is not None:
-                self._credit_pending_to_session(
-                    self._current,
-                    self._pending_switch,
-                )
-            self._pending_switch = {
-                "domain": new_domain,
-                "since": now,
-                "process_name": process_name,
-                "exe_path": exe_path,
-                "raw_title": raw_title,
-                "norm_title": norm_title,
-                "cat_key": cat_key,
-                "cat_name": cat_name,
-                "active_rule": active_rule,
-                "pid": self._last_pid,
+    def _handle_cross_domain(self, now, domain, process_name, exe_path, raw_title,
+                             norm_title, cat_key, cat_name, active_rule, idle_seconds, hwnd):
+        """Confirm the domain over time, recording separate foreground segments."""
+        pending = self._pending_switch
+        same_domain = pending is not None and pending["domain"] == domain
+        same_app = same_domain and pending["process_name"].casefold() == process_name.casefold()
+        metadata = {
+            "process_name": process_name, "exe_path": exe_path, "raw_title": raw_title,
+            "norm_title": norm_title, "cat_key": cat_key, "cat_name": cat_name,
+            "active_rule": active_rule, "pid": self._last_pid, "observed_at": now,
+        }
+        if same_app and pending["cat_key"] == cat_key:
+            pending.update(metadata)
+        else:
+            if pending is not None:
+                self._grace_segments.append(self._detach_pending(pending, "app_change"))
+            if domain == "entertainment" and not same_domain:
+                self._reset_idle_epoch()
+                self._last_cursor_pos = None
+                self._last_kb_state = None
+            pending = {
+                **metadata,
+                "session_id": uuid.uuid4().hex[:12],
+                "started_at": now,
+                "since": pending["since"] if same_domain else now,
+                "domain": domain,
                 "engaged_during_grace": 0,
                 "passive_during_grace": 0,
                 "idle_during_grace": 0,
                 "video_silent_idle": 0,
                 "idle_corrected": self._idle_corrected,
             }
-            self._tick_grace_current(now)
-            return False
+            self._pending_switch = pending
 
-        # Always tick first so every second is accounted correctly
+        if domain == "entertainment":
+            self._tick_immediate_switch(idle_seconds, now, hwnd)
+            return
         self._tick_grace_current(now)
-        elapsed = (now - self._pending_switch["since"]).total_seconds()
-        if elapsed < self.cross_group_grace:
-            return False
+        if (now - pending["since"]).total_seconds() >= self.cross_group_grace:
+            self._finish_grace("domain_change", keep_latest=True)
 
-        # ── Grace period expired → confirm switch ──────────────────
-        p = self._pending_switch
-        self._current.end_time = p["since"]
-        self._current.switch_reason = "domain_change"
-        if not self._emit_session():
-            return False
+    def _tick_immediate_switch(self, idle_seconds, now, hwnd) -> None:
+        try:
+            finished = self._finish_grace("domain_change", keep_latest=True)
+        except Exception:
+            self._tick_grace_current(now)
+            raise
+        if finished:
+            self._tick_current(idle_seconds, now, hwnd)
+        else:
+            self._tick_grace_current(now)
 
-        engaged, passive, idle = self._pending_components(p)
-        pending_duration = engaged + passive + idle
-        self._current = ActivitySession(
-            session_id=uuid.uuid4().hex[:12],
-            start_time=p["since"],   # backdate to switch point
-            end_time=now,
-            date=date_str,
-            process_name=p["process_name"],
-            exe_path=p["exe_path"],
-            window_title=p["raw_title"],
-            normalized_title=p["norm_title"],
-            category_key=p["cat_key"],
-            category_name=p["cat_name"],
-            active_rule=p["active_rule"],
-            duration_seconds=pending_duration,
+    def _finish_grace(self, reason: str, *, keep_latest: bool) -> bool:
+        pending = self._pending_switch
+        # The old session remains retryable until the persistence callback
+        # accepts it. Only then can the application segments be released.
+        if not self._end_current(reason, self._current.end_time):
+            return False
+        latest = self._detach_pending(pending, "" if keep_latest else reason)
+        self._completed_grace.extend(self._grace_segments)
+        self._grace_segments.clear()
+        self._pending_switch = None
+        if keep_latest:
+            self._current = latest
+            self._video_silent_idle = pending["video_silent_idle"]
+        else:
+            self._completed_grace.append(latest)
+            self._video_silent_idle = 0.0
+        return True
+
+    def _session_from_pending(self, pending: dict, reason: str) -> ActivitySession:
+        engaged, passive, idle = self._pending_components(pending)
+        started_at = pending["started_at"]
+        return ActivitySession(
+            session_id=pending["session_id"],
+            start_time=started_at,
+            end_time=pending["observed_at"],
+            date=started_at.strftime("%Y-%m-%d"),
+            process_name=pending["process_name"],
+            exe_path=pending["exe_path"],
+            window_title=pending["raw_title"],
+            normalized_title=pending["norm_title"],
+            category_key=pending["cat_key"],
+            category_name=pending["cat_name"],
+            active_rule=pending["active_rule"],
+            duration_seconds=engaged + passive + idle,
             effective_seconds=engaged + passive,
             idle_seconds=idle,
-            initial_title=p["norm_title"],
+            switch_reason=reason,
+            initial_title=pending["norm_title"],
             engaged_seconds=engaged,
             passive_seconds=passive,
             classification_version=self.classification_version,
         )
-        self._reassign_provisional_owner(p, self._current)
-        self._pending_switch = None
-        self._video_silent_idle = p.get("video_silent_idle", 0)
-        return False
+
+    def _detach_pending(self, pending: dict, reason: str) -> ActivitySession:
+        session = self._session_from_pending(pending, reason)
+        self._reassign_provisional_owner(pending, session)
+        return session
+
+    def _drain_completed_grace(self) -> bool:
+        while self._completed_grace:
+            if not self._publish_session(self._completed_grace[0]):
+                return False
+            self._completed_grace.popleft()
+        return True
 
     def _maybe_flush(self):
         """Persist the current session after real monotonic time has elapsed."""
+        if not self._drain_completed_grace():
+            return
         now = self._monotonic_clock()
         if now - self._last_flush_at < self.flush_interval:
             return
@@ -1216,6 +1008,7 @@ class SessionTracker:
         p = self._pending_switch
         if p is None:
             return
+        p["observed_at"] = now
 
         audio_playing = self._is_audio_playing(
             p.get("cat_key", ""),
@@ -1445,15 +1238,29 @@ class SessionTracker:
                 or session._db_row_id > 0
                 or session.session_id == self._last_submitted_session_id)
 
-    def _emit_session(self):
-        if self._current is None:
-            return True
+    def _end_current(self, reason: str, end_time: datetime) -> bool:
         session = self._current
+        original = session.end_time, session.switch_reason
+        session.end_time, session.switch_reason = end_time, reason
+        try:
+            if self._emit_session():
+                return True
+        finally:
+            if self._current is session:
+                session.end_time, session.switch_reason = original
+        return False
+
+    def _emit_session(self) -> bool:
+        if self._current is not None and not self._publish_session(self._current):
+            return False
+        self._current = None
+        return True
+
+    def _publish_session(self, session: ActivitySession) -> bool:
         if not self._should_persist(session):
             self._provisional_attention = [
                 entry for entry in self._provisional_attention if entry["owner"] is not session
             ]
-            self._current = None
             self._refresh_rewrite_capacity()
             return True
         if not self._can_persist_provisional_owner(session):
@@ -1467,83 +1274,43 @@ class SessionTracker:
                 return False
             self._last_submitted_session_id = session.session_id
             self._mark_provisional_persisted(session)
-        self._current = None
         return True
 
-    def _make_snapshot(self, idle_seconds):
-        """Build a UI-compatible snapshot dict for the sample_updated signal.
-
-        When a cross-domain switch is pending (grace period), display
-        the pending target's category so the real-time monitor reflects
-        what the user is actually doing right now. Session persistence
-        still waits for the grace period to complete.
-        """
-        s = self._current
-        p = self._pending_switch
-
-        if s:
-            cat_key = s.category_key or ""
-            cat_name = s.category_name or ""
-        else:
-            cat_key = ""
-            cat_name = ""
-
-        # Use pending switch target for real-time display
-        if p:
-            cat_key = p.get("cat_key", cat_key)
-            cat_name = p.get("cat_name", cat_name)
-
-        active_rule = (
-            p.get("active_rule", s.active_rule if s else "")
-            if p else (s.active_rule if s else "")
-        )
-        process_name = p.get("process_name", "") if p else (s.process_name if s else "")
-        window_title = p.get("raw_title", "") if p else (s.window_title if s else "")
-        audio_playing = self._is_audio_playing(
-            cat_key,
-            p.get("pid", self._last_pid) if p else self._last_pid,
-            process_name,
-            window_title,
-        )
-        bucket = self._last_attention_state
-        is_eff = bucket in {"engaged", "passive"}
-        if s is None and not p:
-            audio_playing = False
-            is_eff = False
-            bucket = "idle"
-
+    def _make_snapshot(self, idle_seconds: float) -> dict:
+        """Use application identity and counters from the same foreground segment."""
+        pending = self._pending_switch
+        session = self._session_from_pending(pending, "") if pending else self._current
+        now = datetime.now()
+        category = getattr(session, "category_key", "") or ""
+        process = getattr(session, "process_name", "")
+        title = getattr(session, "window_title", "")
+        pid = pending["pid"] if pending else self._last_pid
+        bucket = self._last_attention_state if session is not None else "idle"
         return {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "date": s.date if s else datetime.now().strftime("%Y-%m-%d"),
-            "session_id": s.session_id if s else "",
-            "process_name": process_name,
-            "exe_path": (p.get("exe_path", s.exe_path if s else "") if p else (s.exe_path if s else "")),
-            "window_title": window_title,
-            "normalized_title": (p.get("norm_title", s.normalized_title if s else "") if p else (s.normalized_title if s else "")),
-            "category_key": cat_key,
-            "category_name": cat_name,
-            "classification_detail": dict(getattr(self, '_ai_display', {})),
-            "active_rule": active_rule,
-            "duration_seconds": s.duration_seconds if s else 0,
-            "effective_seconds": s.effective_seconds if s else 0,
-            "engaged_seconds": s.engaged_seconds if s else 0,
-            "passive_seconds": s.passive_seconds if s else 0,
+            "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "date": getattr(session, "date", now.strftime("%Y-%m-%d")),
+            "session_id": getattr(session, "session_id", ""),
+            "process_name": process,
+            "exe_path": getattr(session, "exe_path", ""),
+            "window_title": title,
+            "normalized_title": getattr(session, "normalized_title", ""),
+            "category_key": category,
+            "category_name": getattr(session, "category_name", "") or "",
+            "classification_detail": dict(getattr(self, "_ai_display", {})),
+            "active_rule": getattr(session, "active_rule", ""),
+            "duration_seconds": getattr(session, "duration_seconds", 0),
+            "effective_seconds": getattr(session, "effective_seconds", 0),
+            "engaged_seconds": getattr(session, "engaged_seconds", 0),
+            "passive_seconds": getattr(session, "passive_seconds", 0),
             "idle_seconds": idle_seconds,
-            "session_idle_seconds": s.idle_seconds if s else 0,
+            "session_idle_seconds": getattr(session, "idle_seconds", 0),
             "persistent_idle": self._persistent_idle,
-            "audio_playing": audio_playing,
+            "audio_playing": bool(session and self._is_audio_playing(category, pid, process, title)),
             "attention_state": bucket,
-            "metric_version": s.metric_version if s else "attention-v1",
-            "classification_version": (
-                s.classification_version if s else self.classification_version
-            ),
-            "is_user_active": (
-                cat_key != "idle" and self._persistent_idle <= self.idle_threshold
-            ),
-            "is_effective": is_eff,
-            "pending_switch_domain": self._pending_switch["domain"] if self._pending_switch else None,
-            "pending_switch_elapsed": (
-                int((datetime.now() - self._pending_switch["since"]).total_seconds())
-                if self._pending_switch else 0
-            ),
+            "metric_version": getattr(session, "metric_version", "attention-v1"),
+            "classification_version": getattr(session, "classification_version", self.classification_version),
+            "is_user_active": category != "idle" and self._persistent_idle <= self.idle_threshold,
+            "is_effective": bucket in {"engaged", "passive"},
+            "pending_switch_domain": pending["domain"] if pending else None,
+            "pending_switch_elapsed": int((now - pending["since"]).total_seconds()) if pending else 0,
         }

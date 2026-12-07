@@ -776,9 +776,9 @@ def test_settings_reload_clears_pending_state_at_rule_version_boundary(
     worker.update_settings({"tracker": {"sample_interval_seconds": 3}})
     worker._consume_commands()
 
-    assert len(ended) == 1
-    assert ended[0].duration_seconds == old_duration + pending_seconds
-    assert ended[0].classification_version == "rules-old"
+    assert [item.process_name for item in ended] == ["Code.exe", "Chat.exe"]
+    assert [item.duration_seconds for item in ended] == [old_duration, pending_seconds]
+    assert all(item.classification_version == "rules-old" for item in ended)
     assert tracker.current_session is None
     assert tracker._pending_switch is None
     assert tracker.classifier is replacement_classifier
@@ -1054,6 +1054,39 @@ def test_cleanup_spools_retained_tail_when_full_queue_never_recovers(tmp_path):
     assert worker.health.recovery_pending == 2
     assert worker.health.shutdown_safe is True
     assert store.closed is True
+
+
+def test_shutdown_deadline_spools_every_unconfirmed_app_segment(tmp_path, monkeypatch):
+    class MultipleAppsClassifier(VersionedStaticClassifier):
+        def classify(self, process_name, title):
+            return super().classify("Chat.exe" if process_name == "Forum.exe" else process_name, title)
+
+    monkeypatch.setattr("daylens.session_tracker._get_cursor_pos", lambda: (0, 0))
+    monkeypatch.setattr("daylens.session_tracker._get_keyboard_snapshot", lambda: bytes(256))
+    worker = worker_module.RecordingWorker(
+        str(tmp_path / "config.yaml"), str(tmp_path / "usage.db"), {},
+        recovery_path=tmp_path / "recovery.json",
+    )
+    worker._store = FakeStore([])
+    worker._shutdown_deadline_seconds = 0
+    tracker = SessionTracker(
+        config={"tracker": {"min_session_seconds": 1}},
+        classifier=MultipleAppsClassifier("rules-old"),
+        on_session_end=worker._persist_or_queue,
+    )
+    worker._tracker = tracker
+    snapshots = []
+    for process in ("Code.exe", "Chat.exe", "Forum.exe"):
+        tracker.mark_user_active()
+        snapshots.append(tracker.tick(0, {"process_name": process}))
+
+    worker._cleanup()
+
+    recovered = worker._recovery_spool.load_sessions()
+    assert [session.session_id for session in recovered] == [sample["session_id"] for sample in snapshots]
+    assert [session.process_name for session in recovered] == ["Code.exe", "Chat.exe", "Forum.exe"]
+    assert all(session.duration_seconds == session.effective_seconds == 1 for session in recovered)
+    assert worker.health.shutdown_safe and worker.health.recovery_pending == 3
 
 
 def test_worker_rewrite_adapter_hands_failure_to_bounded_persist_queue(

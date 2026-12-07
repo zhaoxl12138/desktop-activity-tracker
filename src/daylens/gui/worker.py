@@ -111,7 +111,7 @@ class RecordingWorker(QThread):
         self._store = None
         self._listener = None
         self._pending_persists: OrderedDict[str, _PendingPersist] = OrderedDict()
-        self._retained_tail = None
+        self._retained_sessions = ()
         self._last_error = ""
         self._fatal = False
         self._recoverable_fatal = False
@@ -199,9 +199,15 @@ class RecordingWorker(QThread):
         session_ids.update(
             session.session_id for session in self._tracker_pending_rewrites()
         )
-        if self._retained_tail is not None:
-            session_ids.add(self._persistence_key(self._retained_tail))
+        session_ids.update(self._persistence_key(session) for session in self._retained_sessions)
         return len(session_ids)
+
+    def _tracker_recovery_sessions(self) -> tuple:
+        snapshot = getattr(self._tracker, "recovery_sessions", None)
+        if callable(snapshot):
+            return snapshot()
+        tail = getattr(self._tracker, "current_session", None)
+        return (tail,) if tail is not None else ()
 
     def _tracker_pending_rewrites(self) -> tuple:
         snapshot = getattr(self._tracker, "pending_rewrite_sessions", None)
@@ -466,19 +472,7 @@ class RecordingWorker(QThread):
             if had_tracker_rewrites:
                 self._drain_pending_persists()
 
-        if self._tracker is not None and self._tracker.current_session is not None:
-            tail = self._tracker.current_session
-            if self._remaining_shutdown_ms() <= 0:
-                self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
-            else:
-                try:
-                    if self._tracker.finish_current("shutdown"):
-                        self._retained_tail = None
-                    else:
-                        self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
-                except Exception as error:
-                    self._retained_tail = getattr(self._tracker, "recovery_tail", tail)
-                    self._report_error(error, "degraded")
+        self._finish_tracker_for_shutdown()
 
         if self._store is not None:
             self._drain_pending_persists()
@@ -493,16 +487,12 @@ class RecordingWorker(QThread):
             # A queue-full tail stays owned by SessionTracker. If draining made
             # room, hand it off now and give it the same bounded retry budget.
             if (
-                self._retained_tail is not None
+                self._retained_sessions
                 and len(self._pending_persists) < self._max_pending_persists
                 and self._remaining_shutdown_ms() > 0
             ):
-                try:
-                    if self._tracker.finish_current("shutdown"):
-                        self._retained_tail = None
-                    self._drain_pending_persists()
-                except Exception as error:
-                    self._report_error(error, "degraded")
+                self._finish_tracker_for_shutdown()
+                self._drain_pending_persists()
 
             if self._pending_persist_count():
                 self._spool_unresolved()
@@ -521,6 +511,20 @@ class RecordingWorker(QThread):
         else:
             self._set_health(shutdown_safe=shutdown_safe)
         self._shutdown_deadline = None
+
+    def _finish_tracker_for_shutdown(self) -> None:
+        self._retained_sessions = self._tracker_recovery_sessions()
+        if self._tracker is None or self._remaining_shutdown_ms() <= 0:
+            return
+        if not self._retained_sessions and self._tracker.current_session is None:
+            return
+        try:
+            if self._tracker.finish_current("shutdown"):
+                self._retained_sessions = ()
+                return
+        except Exception as error:
+            self._report_error(error, "degraded")
+        self._retained_sessions = self._tracker_recovery_sessions()
 
     def _record_sample_success(self, sampled_at: datetime) -> None:
         self._last_successful_sample_monotonic = self._monotonic_clock()
@@ -566,10 +570,8 @@ class RecordingWorker(QThread):
         )
         for session in rewrites:
             sessions_by_id[self._persistence_key(session)] = session
-        if self._retained_tail is not None:
-            sessions_by_id[self._persistence_key(self._retained_tail)] = (
-                self._retained_tail
-            )
+        for session in self._retained_sessions:
+            sessions_by_id[self._persistence_key(session)] = session
         try:
             stored_count = self._recovery_spool.store_sessions(
                 sessions_by_id.values()
@@ -580,7 +582,7 @@ class RecordingWorker(QThread):
             return
 
         self._pending_persists.clear()
-        self._retained_tail = None
+        self._retained_sessions = ()
         acknowledge = getattr(
             self._tracker,
             "acknowledge_pending_rewrites",

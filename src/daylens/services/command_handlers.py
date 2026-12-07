@@ -109,31 +109,24 @@ def handle_start(config: dict, config_path: str) -> None:
                 time.sleep(sampling_cadence.next_sleep_seconds(sample_interval))
 
     shutdown_error = None
-    unresolved_tail = getattr(tracker, "current_session", None)
     for _ in range(shutdown_attempts):
-        current_tail = getattr(tracker, "current_session", None)
-        if current_tail is not None:
-            unresolved_tail = current_tail
         try:
             drain_rewrites = getattr(tracker, "drain_pending_rewrites", None)
             rewrites_drained = (
                 bool(drain_rewrites()) if callable(drain_rewrites) else True
             )
-            tail_finished = (
-                bool(tracker.finish_current("shutdown"))
-                if current_tail is not None
-                else True
-            )
-            if tail_finished:
-                unresolved_tail = None
+            tail_finished = bool(tracker.finish_current("shutdown"))
             if rewrites_drained and tail_finished:
                 break
         except Exception as exc:
             shutdown_error = exc
     else:
-        current_tail = getattr(tracker, "current_session", None)
-        if current_tail is not None:
-            unresolved_tail = getattr(tracker, "recovery_tail", current_tail)
+        recovery_snapshot = getattr(tracker, "recovery_sessions", None)
+        current = getattr(tracker, "current_session", None)
+        recovery_sessions = (
+            recovery_snapshot() if callable(recovery_snapshot)
+            else ((current,) if current is not None else ())
+        )
         pending_snapshot = getattr(tracker, "pending_rewrite_sessions", None)
         pending_rewrites = (
             tuple(pending_snapshot()) if callable(pending_snapshot) else ()
@@ -141,8 +134,7 @@ def handle_start(config: dict, config_path: str) -> None:
         unresolved = {
             session.session_id: session for session in pending_rewrites
         }
-        if unresolved_tail is not None:
-            unresolved[unresolved_tail.session_id] = unresolved_tail
+        unresolved.update((session.session_id, session) for session in recovery_sessions)
         if not unresolved:
             _recording_lock.close()
             raise RuntimeError(
